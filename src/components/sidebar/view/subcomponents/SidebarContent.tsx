@@ -180,11 +180,15 @@ export default function SidebarContent({
     const key = `${sessionId}:${provider}`;
     setHiddenSessions((prev) => new Map(prev).set(key, lastActivity));
     try {
-      await authenticatedFetch(`/api/sessions/${sessionId}/hide`, {
+      const response = await authenticatedFetch(`/api/sessions/${sessionId}/hide`, {
         method: 'POST',
         body: JSON.stringify({ provider, lastActivity }),
       });
-    } catch {
+      if (!response.ok) {
+        throw new Error(`Failed to hide session: ${response.status}`);
+      }
+    } catch (error) {
+      console.error('[Sidebar] Failed to hide session:', error);
       setHiddenSessions((prev) => {
         const next = new Map(prev);
         next.delete(key);
