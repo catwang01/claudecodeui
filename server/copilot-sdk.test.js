@@ -376,6 +376,100 @@ describe('queryCopilotSDK native persistence', () => {
   });
 });
 
+describe('queryCopilotSDK pending session status', () => {
+  it.each([
+    ['start', 'complete'],
+    ['resume', 'complete'],
+    ['start', 'fail'],
+    ['resume', 'fail'],
+    ['start', 'abort'],
+    ['resume', 'abort'],
+  ])('tracks a session during %s and cleans up on %s', async (stage, outcome) => {
+    const sessionId = `copilot-pending-${stage}-${outcome}`;
+    const nativeSessionId = `native-${sessionId}`;
+    let release;
+    let reject;
+    const pending = new Promise((resolve, rejectPending) => {
+      release = resolve;
+      reject = rejectPending;
+    });
+    let entered;
+    const stageEntered = new Promise((resolve) => { entered = resolve; });
+    const waitForStage = () => {
+      entered();
+      return pending;
+    };
+    const handlers = new Map();
+    let runningStartTime;
+    const fakeSession = {
+      sessionId: nativeSessionId,
+      on: (eventName, handler) => {
+        if (typeof eventName !== 'string') return () => {};
+        handlers.set(eventName, handler);
+        return () => handlers.delete(eventName);
+      },
+      send: vi.fn(async () => {
+        runningStartTime = copilotSdk.getCopilotSessionStartTime(sessionId);
+        setTimeout(() => handlers.get('session.idle')?.({ type: 'session.idle', data: {} }), 0);
+      }),
+      disconnect: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.spyOn(CopilotClient.prototype, 'start')
+      .mockImplementation(stage === 'start' ? waitForStage : async () => {});
+    vi.spyOn(CopilotClient.prototype, 'stop').mockResolvedValue([]);
+    vi.spyOn(CopilotClient.prototype, 'resumeSession')
+      .mockImplementation(stage === 'resume' ? waitForStage : async () => fakeSession);
+    vi.spyOn(sessionsDb, 'getSessionById').mockReturnValue({
+      session_id: sessionId,
+      provider_session_id: nativeSessionId,
+    });
+    vi.spyOn(sessionsDb, 'createSession').mockReturnValue(sessionId);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const messages = [];
+    const startedAt = Date.now();
+    const query = queryCopilotSDK('Continue.', {
+      sessionId,
+      cwd: os.tmpdir(),
+      env: { SCHEDULED_TASK_ID: 'copilot-status-test' },
+    }, { send: frame => messages.push(JSON.parse(frame)) });
+    await stageEntered;
+
+    let pendingStartTime;
+    try {
+      expect(copilotSdk.isCopilotSessionActive(sessionId)).toBe(true);
+      expect(copilotSdk.getActiveCopilotSessions()).toContain(sessionId);
+      pendingStartTime = copilotSdk.getCopilotSessionStartTime(sessionId);
+      expect(pendingStartTime).toBeGreaterThanOrEqual(startedAt);
+      expect(pendingStartTime).toBeLessThanOrEqual(Date.now());
+      if (outcome === 'abort') {
+        expect(copilotSdk.abortCopilotSession(sessionId)).toBe(true);
+      }
+    } finally {
+      if (outcome === 'fail') reject(new Error('Copilot setup failed'));
+      else release(stage === 'resume' ? fakeSession : undefined);
+      await query;
+    }
+
+    expect(copilotSdk.isCopilotSessionActive(sessionId)).toBe(false);
+    expect(copilotSdk.getActiveCopilotSessions()).not.toContain(sessionId);
+    expect(copilotSdk.getCopilotSessionStartTime(sessionId)).toBeNull();
+    expect(messages.filter(frame => frame.kind === 'complete')).toEqual([
+      expect.objectContaining({
+        sessionId,
+        exitCode: outcome === 'complete' ? 0 : outcome === 'abort' ? 130 : 1,
+      }),
+    ]);
+    if (outcome === 'complete') {
+      expect(runningStartTime).toBe(pendingStartTime);
+    } else {
+      expect(fakeSession.send).not.toHaveBeenCalled();
+    }
+    if (outcome === 'abort') {
+      expect(messages.filter(frame => frame.kind === 'error')).toEqual([]);
+    }
+  });
+});
+
 describe('buildCopilotAttachments', () => {
   it('converts uploaded images into SDK blob attachments', () => {
     expect(buildCopilotAttachments({
