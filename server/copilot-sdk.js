@@ -482,6 +482,11 @@ export async function queryCopilotSDK(command, options = {}, ws) {
   let capturedSessionId = sessionId || null;
   let jsonlPath = null;
   const abortController = new AbortController();
+  const activeEntry = {
+    copilotSession: null,
+    abortController,
+    startTime: Date.now(),
+  };
   let taskClient = null;
 
   const send = (msg) => {
@@ -499,6 +504,7 @@ export async function queryCopilotSDK(command, options = {}, ws) {
   };
 
   try {
+    if (capturedSessionId) activeSessions.set(capturedSessionId, activeEntry);
     const taskEnv = filterScheduledTaskEnv(options.env);
     if (Object.keys(taskEnv).length > 0) {
       // Runtime environment is client-wide, so each scheduled run needs its own client.
@@ -506,6 +512,7 @@ export async function queryCopilotSDK(command, options = {}, ws) {
       await taskClient.start();
     }
     const client = taskClient ?? await getClient();
+    abortController.signal.throwIfAborted();
 
     // ── Permission handler ────────────────────────────────────────────────────
     // For bypassPermissions / acceptEdits: approve silently.
@@ -567,6 +574,11 @@ export async function queryCopilotSDK(command, options = {}, ws) {
         enableConfigDiscovery: true,
       }, { userId: ws?.userId ?? null }));
     }
+    activeEntry.copilotSession = session;
+    if (abortController.signal.aborted) {
+      await session.disconnect();
+      abortController.signal.throwIfAborted();
+    }
 
     // ── Map session IDs ───────────────────────────────────────────────────────
     const copilotSessionId = session.sessionId;
@@ -600,11 +612,7 @@ export async function queryCopilotSDK(command, options = {}, ws) {
       console.warn('[copilot-sdk] Failed to register session in DB:', dbErr.message);
     }
 
-    activeSessions.set(capturedSessionId, {
-      copilotSession: session,
-      abortController,
-      startTime: Date.now(),
-    });
+    activeSessions.set(capturedSessionId, activeEntry);
 
     // Emit session_created when this is a brand-new session
     if (!sessionId) {
@@ -780,22 +788,29 @@ export async function queryCopilotSDK(command, options = {}, ws) {
 
     console.log(`[copilot-sdk] Session ${capturedSessionId?.slice(0, 8)} complete (aborted=${wasAborted})`);
   } catch (err) {
-    console.error('[copilot-sdk] Error:', err.message);
-    send(createNormalizedMessage({
-      kind: 'error',
-      content: err.message,
-      sessionId: capturedSessionId || sessionId,
-      provider: 'copilot',
-    }));
-    notifyRunFailed({ writer: ws, sessionId: capturedSessionId || sessionId, provider: 'copilot' });
+    const wasAborted = abortController.signal.aborted && err === abortController.signal.reason;
+    if (wasAborted) {
+      notifyRunStopped({ writer: ws, sessionId: capturedSessionId || sessionId, provider: 'copilot' });
+    } else {
+      console.error('[copilot-sdk] Error:', err.message);
+      send(createNormalizedMessage({
+        kind: 'error',
+        content: err.message,
+        sessionId: capturedSessionId || sessionId,
+        provider: 'copilot',
+      }));
+      notifyRunFailed({ writer: ws, sessionId: capturedSessionId || sessionId, provider: 'copilot' });
+    }
     send(createNormalizedMessage({
       kind: 'complete',
-      exitCode: 1,
+      exitCode: wasAborted ? 130 : 1,
       sessionId: capturedSessionId || sessionId,
       provider: 'copilot',
     }));
   } finally {
-    if (capturedSessionId) activeSessions.delete(capturedSessionId);
+    if (capturedSessionId && activeSessions.get(capturedSessionId) === activeEntry) {
+      activeSessions.delete(capturedSessionId);
+    }
     if (taskClient) {
       try {
         const errors = await taskClient.stop();
