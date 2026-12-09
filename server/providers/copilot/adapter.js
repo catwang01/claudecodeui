@@ -241,6 +241,17 @@ function parseEvent(event, sessionId, counter) {
   // { type: 'user.message', data: { content: '...' }, timestamp, id }
   // { type: 'assistant.message', data: { content: '...' }, timestamp, id }
 
+  if (event.type === 'session.error') {
+    return createNormalizedMessage({
+      id: eventId,
+      sessionId,
+      timestamp: ts,
+      provider: PROVIDER,
+      kind: 'error',
+      content: event.data?.message || 'Copilot session failed',
+    });
+  }
+
   // User message
   if (event.type === 'user.message' && event.data?.content) {
     return createNormalizedMessage({

@@ -19,6 +19,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { fileURLToPath } from 'url';
+import { createRequire } from 'module';
 import { createNormalizedMessage } from './providers/types.js';
 import { notifyRunFailed, notifyRunStopped } from './services/notification-orchestrator.js';
 import { COPILOT_MODELS } from '../shared/modelConstants.js';
@@ -346,6 +348,7 @@ export function createCopilotInternalTools(workingDirectory, userId = null) {
 
 export function buildCopilotSessionConfig(config, { userId = null } = {}) {
   return {
+    extensionSdkPath: path.dirname(fileURLToPath(import.meta.resolve('@github/copilot-sdk'))),
     ...config,
     tools: [
       ...(config.tools || []),
@@ -399,9 +402,33 @@ const _clientReadyCallbacks = [];
 function createClient(env) {
   const gitHubToken = process.env.COPILOT_GITHUB_TOKEN || process.env.GITHUB_TOKEN;
   return new CopilotClient({
+    extensionLaunchProvider: createCopilotExtensionLaunchProvider(),
     ...(gitHubToken ? { gitHubToken } : {}),
     ...(env ? { env } : {}),
   });
+}
+
+export function createCopilotExtensionLaunchProvider() {
+  const runtimePlatform = process.platform === 'linux'
+    && !process.report.getReport().header.glibcVersionRuntime
+    ? 'linuxmusl'
+    : process.platform;
+  const require = createRequire(import.meta.url);
+  const runtimeRoot = path.dirname(require.resolve(
+    `@github/copilot-sdk-${runtimePlatform}-${process.arch}/package.json`
+  ));
+  // The standalone runtime delegates extension processes to the SDK host.
+  const bootstrap = path.join(runtimeRoot, 'preloads', 'extension_bootstrap.mjs');
+  fs.accessSync(bootstrap, fs.constants.R_OK);
+  return {
+    resolve: async ({ modulePath }) => ({
+      launch: {
+        executable: process.execPath,
+        args: [bootstrap],
+        env: { EXTENSION_PATH: modulePath },
+      },
+    }),
+  };
 }
 
 async function getClient() {
@@ -488,6 +515,7 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     startTime: Date.now(),
   };
   let taskClient = null;
+  let sessionErrorEvent = null;
 
   const send = (msg) => {
     try {
@@ -534,7 +562,20 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     // ── Create or resume session ──────────────────────────────────────────────
     let session;
     const existingSession = sessionId ? sessionsDb.getSessionById(sessionId) : null;
-    const providerSessionId = existingSession?.provider_session_id;
+    let providerSessionId = existingSession?.provider_session_id;
+    const forkHistoryPath = existingSession?.jsonl_path
+      && path.basename(existingSession.jsonl_path) !== 'events.jsonl'
+      && sessionDb.getForkParentMap([sessionId], 'copilot').has(sessionId)
+      ? existingSession.jsonl_path
+      : null;
+    if (
+      providerSessionId
+      && forkHistoryPath
+      && !fs.statSync(getCopilotEventsPath(providerSessionId), { throwIfNoEntry: false })?.isFile()
+    ) {
+      console.warn(`[copilot-sdk] Restarting unpersisted fork ${sessionId} from its saved history`);
+      providerSessionId = null;
+    }
     const isUnboundFork = Boolean(
       sessionId
       && !providerSessionId
@@ -559,6 +600,7 @@ export async function queryCopilotSDK(command, options = {}, ws) {
         console.log(`[copilot-sdk] Migrated cancelled legacy schedule metadata in ${eventsPath}`);
       }
       session = await client.resumeSession(providerSessionId, buildCopilotSessionConfig({
+        model: options.model,
         onPermissionRequest,
         workingDirectory: cwd,
         streaming: true,
@@ -592,10 +634,13 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     }
 
     // Copilot owns the transcript. Keep only a reference to its native event log.
-    jsonlPath = getCopilotEventsPath(copilotSessionId);
+    const nativeEventsPath = getCopilotEventsPath(copilotSessionId);
+    jsonlPath = forkHistoryPath
+      && !fs.statSync(nativeEventsPath, { throwIfNoEntry: false })?.isFile()
+      ? forkHistoryPath
+      : nativeEventsPath;
 
-    // Register the native Copilot transcript so REST API can serve history.
-    try {
+    const registerSession = () => {
       console.log('[copilot-sdk] Registering session in DB:', capturedSessionId?.slice(0, 8), jsonlPath);
       sessionsDb.createSession(
         capturedSessionId,
@@ -608,9 +653,17 @@ export async function queryCopilotSDK(command, options = {}, ws) {
         copilotSessionId
       );
       console.log('[copilot-sdk] Session registered in DB');
-    } catch (dbErr) {
-      console.warn('[copilot-sdk] Failed to register session in DB:', dbErr.message);
-    }
+    };
+    registerSession();
+    const registerPersistedTranscript = () => {
+      if (
+        jsonlPath !== nativeEventsPath
+        && fs.statSync(nativeEventsPath, { throwIfNoEntry: false })?.isFile()
+      ) {
+        jsonlPath = nativeEventsPath;
+        registerSession();
+      }
+    };
 
     activeSessions.set(capturedSessionId, activeEntry);
 
@@ -746,28 +799,51 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     // and we only catch the idle that signals the end of this turn.
     console.log('[copilot-sdk] Calling session.send()...');
     const attachments = buildCopilotAttachments(options);
-    await session.send({
-      prompt: promptToSend,
-      ...(attachments.length > 0 ? { attachments } : {}),
+    let rejectSessionError;
+    const sessionError = new Promise((_, reject) => {
+      rejectSessionError = reject;
     });
-    console.log('[copilot-sdk] session.send() resolved, now waiting for session.idle');
+    // Native errors can arrive before send() resolves and need not be followed by idle.
+    const unsubscribeError = session.on('session.error', (event) => {
+      sessionErrorEvent = event;
+      rejectSessionError(new Error(event?.data?.message || 'Copilot session failed'));
+    });
+    let unsubscribeIdle;
+    let unsubscribeAll;
+    let onAbort;
+    try {
+      await Promise.race([
+        sessionError,
+        Promise.resolve().then(() => session.send({
+          prompt: promptToSend,
+          ...(attachments.length > 0 ? { attachments } : {}),
+        })),
+      ]);
+      registerPersistedTranscript();
+      console.log('[copilot-sdk] session.send() resolved, now waiting for session.idle');
 
-    await new Promise((resolve) => {
-      const onAbort = () => {
-        session.disconnect().catch(() => {});
-        resolve(undefined);
-      };
-      abortController.signal.addEventListener('abort', onAbort, { once: true });
-      // Log all events to understand what's happening
-      const unsubAll = session.on((event) => {
-        console.log('[copilot-sdk] event:', event.type, JSON.stringify(event.data)?.slice(0, 100));
+      const sessionIdle = new Promise((resolve) => {
+        onAbort = () => {
+          session.disconnect().catch(() => {});
+          resolve(undefined);
+        };
+        abortController.signal.addEventListener('abort', onAbort, { once: true });
+        unsubscribeAll = session.on((event) => {
+          console.log('[copilot-sdk] event:', event.type, JSON.stringify(event.data)?.slice(0, 100));
+        });
+        unsubscribeIdle = session.on('session.idle', () => {
+          console.log('[copilot-sdk] session.idle received — resolving');
+          resolve(undefined);
+        });
       });
-      session.on('session.idle', () => {
-        console.log('[copilot-sdk] session.idle received — resolving');
-        unsubAll();
-        resolve(undefined);
-      });
-    });
+      await Promise.race([sessionError, sessionIdle]);
+      registerPersistedTranscript();
+    } finally {
+      unsubscribeError();
+      unsubscribeIdle?.();
+      unsubscribeAll?.();
+      if (onAbort) abortController.signal.removeEventListener('abort', onAbort);
+    }
 
     // ── Complete ──────────────────────────────────────────────────────────────
     const wasAborted = abortController.signal.aborted;
@@ -794,6 +870,8 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     } else {
       console.error('[copilot-sdk] Error:', err.message);
       send(createNormalizedMessage({
+        id: sessionErrorEvent?.id,
+        timestamp: sessionErrorEvent?.timestamp,
         kind: 'error',
         content: err.message,
         sessionId: capturedSessionId || sessionId,

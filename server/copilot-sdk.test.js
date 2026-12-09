@@ -278,7 +278,13 @@ describe('getCopilotEventsPath', () => {
 });
 
 describe('queryCopilotSDK native persistence', () => {
-  it.each([false, true])('registers native events and user-scoped tools (resume=%s)', async (resume) => {
+  it.each([
+    { resume: false, model: undefined },
+    { resume: false, model: 'gemini-4-neon' },
+    { resume: true, model: undefined },
+    { resume: true, model: 'gpt-5.5' },
+    { resume: true, model: 'gemini-4-neon' },
+  ])('registers native events, selected model and user-scoped tools (resume=$resume, model=$model)', async ({ resume, model }) => {
     vi.stubEnv('SCHEDULED_TASKS_TOOLS', '1');
     const sessionId = `native-${Date.now()}`;
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-native-session-'));
@@ -326,6 +332,7 @@ describe('queryCopilotSDK native persistence', () => {
       'Use the native Copilot session.',
       {
         cwd,
+        model,
         ...(resume ? { sessionId } : {}),
         env: { SCHEDULED_TASK_ID: 'copilot-task', PATH: 'not-allowed' },
       },
@@ -350,6 +357,10 @@ describe('queryCopilotSDK native persistence', () => {
     expect(process.env.SCHEDULED_TASK_ID).not.toBe('copilot-task');
     expect(stopClient).toHaveBeenCalledOnce();
     const config = openSession.mock.calls[0][resume ? 1 : 0];
+    expect(config.model).toBe(resume ? model : model || 'gpt-5.5');
+    if (resume) {
+      expect(openSession.mock.calls[0][0]).toBe(sessionId);
+    }
     const createTool = config.tools.find((tool) => tool.name === 'schedule_create');
     expect(createTool).toBeDefined();
     vi.stubEnv('SCHEDULED_TASKS_WORKSPACE', '0');
@@ -470,6 +481,87 @@ describe('queryCopilotSDK pending session status', () => {
   });
 });
 
+describe('queryCopilotSDK session errors', () => {
+  it.each(['during-send', 'after-send', 'without-idle', 'send-rejects'])(
+    'reports a native error once and completes as failed (%s)',
+    async (timing) => {
+      const sessionId = `copilot-error-${timing}`;
+      const message = 'Execution failed: CAPIError: 400 invalid request body (Request ID: test-request)';
+      const errorEvent = {
+        type: 'session.error',
+        id: 'native-error-event',
+        timestamp: '2026-11-18T09:32:25.556Z',
+        data: { errorType: 'query', message, statusCode: 400 },
+      };
+      const handlers = new Map();
+      const emitError = () => handlers.get('session.error')?.(errorEvent);
+      const emitIdle = () => handlers.get('session.idle')?.({ type: 'session.idle', data: {} });
+      let releaseSend;
+      const pendingSend = new Promise((resolve) => { releaseSend = resolve; });
+      const fakeSession = {
+        sessionId,
+        on: (eventName, handler) => {
+          if (typeof eventName !== 'string') return () => {};
+          handlers.set(eventName, handler);
+          return () => handlers.delete(eventName);
+        },
+        send: async () => {
+          if (timing === 'during-send') {
+            queueMicrotask(emitError);
+            await pendingSend;
+          } else if (timing === 'send-rejects') {
+            emitError();
+            throw new Error(message);
+          } else {
+            setTimeout(() => {
+              emitError();
+              if (timing !== 'without-idle') emitIdle();
+            }, 0);
+          }
+        },
+        disconnect: async () => {},
+      };
+      vi.spyOn(CopilotClient.prototype, 'start').mockResolvedValue(undefined);
+      vi.spyOn(CopilotClient.prototype, 'stop').mockResolvedValue([]);
+      vi.spyOn(CopilotClient.prototype, 'createSession').mockResolvedValue(fakeSession);
+      vi.spyOn(sessionsDb, 'createSession').mockReturnValue(sessionId);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const messages = [];
+      // Let the pre-fix implementation finish too, so failure means a missing
+      // error frame rather than a hung test.
+      const watchdog = setTimeout(() => {
+        releaseSend();
+        setTimeout(emitIdle, 0);
+      }, 500);
+      try {
+        await queryCopilotSDK('Inspect the configuration.', {
+          cwd: os.tmpdir(),
+          env: { SCHEDULED_TASK_ID: 'copilot-error-test' },
+        }, { send: frame => messages.push(JSON.parse(frame)) });
+      } finally {
+        clearTimeout(watchdog);
+        releaseSend();
+      }
+
+      expect(messages.filter(frame => frame.kind === 'error')).toEqual([expect.objectContaining({
+        id: 'native-error-event',
+        timestamp: '2026-11-18T09:32:25.556Z',
+        sessionId,
+        provider: 'copilot',
+        content: message,
+      })]);
+      expect(messages.filter(frame => frame.kind === 'complete')).toEqual([expect.objectContaining({
+        sessionId,
+        provider: 'copilot',
+        exitCode: 1,
+      })]);
+      expect(copilotSdk.isCopilotSessionActive(sessionId)).toBe(false);
+      expect(summaryRefreshMocks.waitForCopilotSessionSummary).not.toHaveBeenCalled();
+      expect(handlers.has('session.error')).toBe(false);
+    },
+  );
+});
+
 describe('buildCopilotAttachments', () => {
   it('converts uploaded images into SDK blob attachments', () => {
     expect(buildCopilotAttachments({
@@ -505,10 +597,26 @@ describe('buildCopilotAttachments', () => {
 });
 
 describe('Copilot internal tools', () => {
+  it('launches extensions through the bundled bootstrap with SDK resolution', async () => {
+    const provider = copilotSdk.createCopilotExtensionLaunchProvider();
+    const modulePath = path.join(os.tmpdir(), 'copilot-extension.mjs');
+    const { launch } = await provider.resolve({ modulePath });
+
+    expect(launch.executable).toBe(process.execPath);
+    expect(launch.env).toEqual({ EXTENSION_PATH: modulePath });
+    expect(launch.args).toHaveLength(1);
+    expect(path.basename(launch.args[0])).toBe('extension_bootstrap.mjs');
+    expect(fs.existsSync(launch.args[0])).toBe(true);
+    expect(fs.existsSync(path.join(path.dirname(launch.args[0]), 'extension_sdk_resolver.mjs'))).toBe(true);
+  });
+
   it('registers download and image tools on every session', () => {
     const config = copilotSdk.buildCopilotSessionConfig({ model: 'gpt-5.5' });
 
     expect(config.model).toBe('gpt-5.5');
+    expect(path.isAbsolute(config.extensionSdkPath)).toBe(true);
+    expect(fs.existsSync(path.join(config.extensionSdkPath, 'index.js'))).toBe(true);
+    expect(fs.existsSync(path.join(config.extensionSdkPath, 'extension.js'))).toBe(true);
     expect(config.tools.map((tool) => tool.name)).toEqual(expect.arrayContaining(['download', 'image']));
     expect(config.tools.every((tool) => tool.skipPermission === true)).toBe(true);
   });

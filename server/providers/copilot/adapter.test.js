@@ -179,6 +179,31 @@ describe('Copilot Adapter - fetchHistory', () => {
     });
   });
 
+  it('restores a native session error after reloading the conversation', async () => {
+    const message = 'Execution failed: CAPIError: 400 invalid request body (Request ID: test-request)';
+    await fs.writeFile(testJsonlPath, [
+      { type: 'user.message', id: 'user-request', timestamp: '2026-11-18T09:32:21.511Z', data: { content: 'Inspect the configuration.' } },
+      { type: 'session.error', id: 'native-error-event', timestamp: '2026-11-18T09:32:25.556Z', data: { errorType: 'query', message, statusCode: 400 } },
+    ].map(event => JSON.stringify(event)).join('\n'), 'utf-8');
+    mockSessionsDb.getSessionById.mockReturnValue({
+      session_id: testSessionId,
+      jsonl_path: testJsonlPath,
+    });
+
+    const history = await copilotAdapter.fetchHistory(testSessionId);
+    expect(history.total).toBe(2);
+    expect(history.messages[1]).toMatchObject({
+      id: 'native-error-event',
+      timestamp: '2026-11-18T09:32:25.556Z',
+      sessionId: testSessionId,
+      provider: 'copilot',
+      kind: 'error',
+      content: message,
+    });
+    const incremental = await copilotAdapter.fetchHistoryAfter(testSessionId, 'user-request');
+    expect(incremental.messages).toEqual([history.messages[1]]);
+  });
+
   it('restores CloudCLI artifact cards from managed Copilot history', async () => {
     const events = [
       {
