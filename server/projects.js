@@ -1555,12 +1555,15 @@ function countForkTreeRootsForRows(rows, provider) {
 }
 
 function dedupeCopilotSessionAliases(sessions) {
+  applyForkParentBatched(sessions, 'copilot');
   const selected = [];
 
   for (const session of sessions) {
     const isNative = path.basename(session.transcriptPath || '') === 'events.jsonl';
     const activity = new Date(session.lastActivity || 0).getTime();
     const duplicateIndex = selected.findIndex((candidate) => {
+      // Forks intentionally share their parent's summary and activity.
+      if (session.forkParentId || candidate.forkParentId) return false;
       const candidateIsNative = path.basename(candidate.transcriptPath || '') === 'events.jsonl';
       const candidateActivity = new Date(candidate.lastActivity || 0).getTime();
       return isNative !== candidateIsNative
@@ -1957,17 +1960,24 @@ async function renameProject(projectName, newDisplayName) {
   return true;
 }
 
-// Delete a session from a project
+// Fork a session without modifying its source transcript.
 async function forkSession(projectName, sessionId, forkAfterTimestamp = null, provider = 'claude') {
   const { randomUUID } = await import('crypto');
   const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
+  const sourceSession = provider === 'copilot' ? sessionsDb.getSessionById(sessionId) : null;
+  if (sourceSession && sourceSession.provider !== 'copilot') {
+    throw new Error(`Session ${sessionId} is not a Copilot session`);
+  }
 
-  const jsonlFile = path.join(projectDir, `${sessionId}.jsonl`);
+  const jsonlFile = sourceSession?.jsonl_path || path.join(projectDir, `${sessionId}.jsonl`);
   let content;
   try {
     content = await fs.readFile(jsonlFile, 'utf8');
-  } catch {
-    throw new Error(`Session ${sessionId} not found`);
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      throw new Error(`Session ${sessionId} not found`, { cause: error });
+    }
+    throw error;
   }
 
   const lines = content.split('\n').filter(line => line.trim());
@@ -1977,7 +1987,14 @@ async function forkSession(projectName, sessionId, forkAfterTimestamp = null, pr
   for (const line of lines) {
     try {
       const entry = JSON.parse(line);
-      if (entry.sessionId === sessionId) sessionEntries.push({ line, entry });
+      if (
+        entry.sessionId === sessionId
+        || (provider === 'copilot' && (
+          !entry.sessionId || entry.sessionId === sourceSession?.provider_session_id
+        ))
+      ) {
+        sessionEntries.push({ line, entry });
+      }
     } catch { /* skip malformed */ }
   }
 
@@ -1992,7 +2009,10 @@ async function forkSession(projectName, sessionId, forkAfterTimestamp = null, pr
         last = i;
       }
     }
-    if (last >= 0) sessionEntries.splice(last + 1);
+    sessionEntries.splice(last + 1);
+  }
+  if (!sessionEntries.length) {
+    throw new Error(`No session history to fork for ${sessionId}`);
   }
 
   const sessionLines = sessionEntries.map(e => e.line);
@@ -2007,6 +2027,7 @@ async function forkSession(projectName, sessionId, forkAfterTimestamp = null, pr
     try {
       const entry = JSON.parse(line);
       if (entry.uuid) uuidMap.set(entry.uuid, randomUUID());
+      if (provider === 'copilot' && entry.id) uuidMap.set(entry.id, randomUUID());
     } catch {}
   }
 
@@ -2015,40 +2036,44 @@ async function forkSession(projectName, sessionId, forkAfterTimestamp = null, pr
     const newEntry = { ...entry, sessionId: newSessionId };
     if (entry.uuid && uuidMap.has(entry.uuid)) newEntry.uuid = uuidMap.get(entry.uuid);
     if (entry.parentUuid && uuidMap.has(entry.parentUuid)) newEntry.parentUuid = uuidMap.get(entry.parentUuid);
+    if (provider === 'copilot') {
+      if (entry.id && uuidMap.has(entry.id)) newEntry.id = uuidMap.get(entry.id);
+      if (entry.parentId && uuidMap.has(entry.parentId)) newEntry.parentId = uuidMap.get(entry.parentId);
+      if (!newEntry.cwd && sourceSession?.project_path) newEntry.cwd = sourceSession.project_path;
+      if (entry.type === 'session.start' && entry.data?.sessionId) {
+        newEntry.data = { ...entry.data, sessionId: newSessionId };
+      }
+    }
     // Update the last entry's timestamp to now so the fork sorts to the top of the session list.
     if (idx === sessionLines.length - 1 && newEntry.timestamp) newEntry.timestamp = now;
     return JSON.stringify(newEntry);
   });
 
-  const newSessionFile = path.join(projectDir, `${newSessionId}.jsonl`);
+  // Managed Copilot snapshots must stay outside provider watch roots, otherwise
+  // the Claude synchronizer reclassifies them as Claude sessions.
+  const targetDir = provider === 'copilot'
+    ? path.join(os.homedir(), '.cloudcli', 'copilot-forks')
+    : projectDir;
+  await fs.mkdir(targetDir, { recursive: true });
+  const newSessionFile = path.join(targetDir, `${newSessionId}.jsonl`);
   await fs.writeFile(newSessionFile, newLines.join('\n') + '\n', 'utf8');
 
-  // Copilot's REST history reader looks up jsonl_path via sessionsDb; without a
-  // row the forked session shows up in the sidebar but its messages don't load.
-  // (Claude discovers sessions purely from disk, so it doesn't need this row.)
-  if (provider === 'copilot') {
-    try {
-      // Reconstruct the cwd from the encoded project name. copilot-sdk.js encodes
-      // the cwd via s/[^a-zA-Z0-9]/-/g, which we can't perfectly invert. The
-      // project_path column on other rows in this project already carries the
-      // real path, so reuse it.
-      const cwdRow = sessionsDb.getSessionById(sessionId);
-      const cwd = cwdRow?.project_path || null;
-      sessionsDb.createSession(newSessionId, 'copilot', cwd || '', null, null, null, newSessionFile);
-    } catch (err) {
-      console.warn(`[Fork] Failed to register forked copilot session ${newSessionId}:`, err.message);
-    }
-  }
-
-  // Record the fork parent relationship so the sidebar can render a fork tree.
   try {
+    if (provider === 'copilot') {
+      const cwd = sourceSession?.project_path
+        || sessionEntries.find(({ entry }) => entry.cwd)?.entry.cwd;
+      if (!cwd) throw new Error(`Missing project path for Copilot session ${sessionId}`);
+      sessionsDb.createSession(newSessionId, 'copilot', cwd, null, null, null, newSessionFile);
+    }
     sessionDb.markForkParent(newSessionId, sessionId, provider);
   } catch (err) {
-    await fs.unlink(newSessionFile).catch(() => {});
+    await fs.unlink(newSessionFile).catch((cleanupError) => {
+      console.error(`[Fork] Failed to remove snapshot ${newSessionFile}:`, cleanupError);
+    });
     if (provider === 'copilot') {
       sessionsDb.deleteSessionById(newSessionId);
     }
-    throw new Error(`Failed to record fork parent: ${err.message}`);
+    throw new Error(`Failed to register forked session: ${err.message}`, { cause: err });
   }
 
   return newSessionId;
