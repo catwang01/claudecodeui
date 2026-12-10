@@ -25,6 +25,7 @@ let closeConnection;
 let copilotAdapter;
 let buildCopilotForkPrompt;
 let queryCopilotSDK;
+let clearCopilotSessionCache;
 let claudeSessionSynchronizer;
 const originalDatabasePath = process.env.DATABASE_PATH;
 const cutoff = '2026-11-11T07:43:55.457Z';
@@ -44,7 +45,7 @@ beforeAll(async () => {
   ({ sessionsDb, sessionDb, db } = await import('./database/db.js'));
   ({ closeConnection } = await import('./modules/database/connection.js'));
   ({ copilotAdapter } = await import('./providers/copilot/adapter.js'));
-  ({ buildCopilotForkPrompt, queryCopilotSDK } = await import('./copilot-sdk.js'));
+  ({ buildCopilotForkPrompt, queryCopilotSDK, clearCopilotSessionCache } = await import('./copilot-sdk.js'));
   ({ claudeSessionSynchronizer } = await import('./modules/providers/list/claude/claude-session-synchronizer.provider.js'));
 });
 
@@ -53,6 +54,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  await clearCopilotSessionCache?.();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   db.exec('DELETE FROM session_fork_parents; DELETE FROM sessions; DELETE FROM session_file_cache;');
@@ -255,6 +257,44 @@ test('continues a fork in a new native session using only the selected history',
   });
   expect(sessionsDb.getSessionById(source.sessionId).provider_session_id).toBe('native-source');
   expect(await fs.readFile(source.transcriptPath, 'utf8')).toBe(source.content);
+});
+
+test('reuses a live fork connection before its native transcript has been persisted', async () => {
+  const source = await nativeSession();
+  const forkId = await forkSession(projectName, source.sessionId, cutoff, 'copilot');
+  const snapshotPath = sessionsDb.getSessionById(forkId).jsonl_path;
+  const handlers = new Map();
+  const sdkSession = {
+    sessionId: 'live-native-fork',
+    on: (event, handler) => {
+      if (typeof event !== 'string') return () => {};
+      handlers.set(event, handler);
+      return () => handlers.delete(event);
+    },
+    send: vi.fn(async () => { handlers.get('session.idle')?.({ type: 'session.idle', data: {} }); }),
+    disconnect: vi.fn().mockResolvedValue(undefined),
+  };
+  vi.spyOn(CopilotClient.prototype, 'start').mockResolvedValue(undefined);
+  const create = vi.spyOn(CopilotClient.prototype, 'createSession').mockResolvedValue(sdkSession);
+  const resume = vi.spyOn(CopilotClient.prototype, 'resumeSession').mockRejectedValue(
+    new Error('The live fork must not be resumed')
+  );
+  const options = { sessionId: forkId, cwd: projectPath };
+  const writer = { send: () => {} };
+
+  await queryCopilotSDK('Continue.', options, writer);
+  await queryCopilotSDK('Continue again.', options, writer);
+
+  expect(create).toHaveBeenCalledOnce();
+  expect(resume).not.toHaveBeenCalled();
+  expect(sdkSession.send).toHaveBeenCalledTimes(2);
+  expect(sdkSession.send.mock.calls[0][0].prompt).toContain('The sender is in metrics.cc.');
+  expect(sdkSession.send.mock.calls[1][0].prompt).toBe('Continue again.');
+  expect(sdkSession.disconnect).not.toHaveBeenCalled();
+  expect(sessionsDb.getSessionById(forkId)).toMatchObject({
+    provider_session_id: 'live-native-fork',
+    jsonl_path: snapshotPath,
+  });
 });
 
 test('preserves fork history after an interrupted first send and retries without resuming an unpersisted session', async () => {

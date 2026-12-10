@@ -475,6 +475,48 @@ export async function listCopilotModels() {
   return normalizeCopilotModels(await client.listModels());
 }
 
+const COPILOT_SESSION_IDLE_MS = 30 * 60 * 1000;
+const cachedCopilotSessions = new Map();
+
+function forgetCachedCopilotSession(entry) {
+  clearTimeout(entry.idleTimer);
+  entry.unsubscribeShutdown?.();
+  if (cachedCopilotSessions.get(entry.session.sessionId) === entry) {
+    cachedCopilotSessions.delete(entry.session.sessionId);
+  }
+}
+
+function disconnectCachedCopilotSession(entry) {
+  if (!entry.closing) {
+    clearTimeout(entry.idleTimer);
+    entry.closing = (async () => {
+      try {
+        await entry.session.disconnect();
+      } finally {
+        forgetCachedCopilotSession(entry);
+      }
+    })();
+  }
+  return entry.closing;
+}
+
+function releaseCachedCopilotSession(entry) {
+  entry.busy = false;
+  entry.idleTimer = setTimeout(() => {
+    console.log('[copilot-sdk] Expiring idle Copilot session:', entry.session.sessionId);
+    disconnectCachedCopilotSession(entry).catch((error) => {
+      console.error('[copilot-sdk] Failed to disconnect expired session:', error);
+    });
+  }, COPILOT_SESSION_IDLE_MS);
+  entry.idleTimer.unref?.();
+}
+
+export async function clearCopilotSessionCache() {
+  await Promise.all(
+    Array.from(cachedCopilotSessions.values(), disconnectCachedCopilotSession)
+  );
+}
+
 // ── Active session tracking ───────────────────────────────────────────────────
 // Map ourSessionId -> { copilotSession, abortController, startTime }
 const activeSessions = new Map();
@@ -515,7 +557,11 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     startTime: Date.now(),
   };
   let taskClient = null;
+  let session = null;
+  let cachedSession = null;
+  let keepCachedSession = false;
   let sessionErrorEvent = null;
+  const turnSubscriptions = [];
 
   const send = (msg) => {
     try {
@@ -532,6 +578,9 @@ export async function queryCopilotSDK(command, options = {}, ws) {
   };
 
   try {
+    if (sessionId && activeSessions.has(sessionId)) {
+      throw new Error(`Copilot session ${sessionId} is already processing a message`);
+    }
     if (capturedSessionId) activeSessions.set(capturedSessionId, activeEntry);
     const taskEnv = filterScheduledTaskEnv(options.env);
     if (Object.keys(taskEnv).length > 0) {
@@ -560,9 +609,32 @@ export async function queryCopilotSDK(command, options = {}, ws) {
         };
 
     // ── Create or resume session ──────────────────────────────────────────────
-    let session;
     const existingSession = sessionId ? sessionsDb.getSessionById(sessionId) : null;
     let providerSessionId = existingSession?.provider_session_id;
+    const sessionScope = JSON.stringify([
+      path.resolve(cwd || process.cwd()),
+      ws?.userId ?? null,
+      permissionMode,
+      isScheduleToolsEnabled(),
+    ]);
+    if (!taskClient && providerSessionId) {
+      const cached = cachedCopilotSessions.get(providerSessionId);
+      if (cached?.closing) {
+        await cached.closing;
+      } else if (cached) {
+        if (cached.busy) {
+          throw new Error(`Copilot session ${providerSessionId} is already processing a message`);
+        }
+        if (cached.scope !== sessionScope) {
+          await disconnectCachedCopilotSession(cached);
+        } else {
+          clearTimeout(cached.idleTimer);
+          cached.busy = true;
+          cachedSession = cached;
+          session = cached.session;
+        }
+      }
+    }
     const forkHistoryPath = existingSession?.jsonl_path
       && path.basename(existingSession.jsonl_path) !== 'events.jsonl'
       && sessionDb.getForkParentMap([sessionId], 'copilot').has(sessionId)
@@ -571,6 +643,7 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     if (
       providerSessionId
       && forkHistoryPath
+      && !session
       && !fs.statSync(getCopilotEventsPath(providerSessionId), { throwIfNoEntry: false })?.isFile()
     ) {
       console.warn(`[copilot-sdk] Restarting unpersisted fork ${sessionId} from its saved history`);
@@ -591,7 +664,13 @@ export async function queryCopilotSDK(command, options = {}, ws) {
         throw new Error(`Unable to load Copilot fork history: ${err.message}`);
       }
     }
-    if (providerSessionId) {
+    if (session) {
+      console.log('[copilot-sdk] Reusing live Copilot session:', providerSessionId);
+      if (options.model && options.model !== cachedSession.model) {
+        await session.setModel(options.model);
+        cachedSession.model = options.model;
+      }
+    } else if (providerSessionId) {
       console.log(
         `[copilot-sdk] Resuming CloudCLI session ${sessionId.slice(0, 8)} via Copilot session ${providerSessionId.slice(0, 8)}`
       );
@@ -617,10 +696,6 @@ export async function queryCopilotSDK(command, options = {}, ws) {
       }, { userId: ws?.userId ?? null }));
     }
     activeEntry.copilotSession = session;
-    if (abortController.signal.aborted) {
-      await session.disconnect();
-      abortController.signal.throwIfAborted();
-    }
 
     // ── Map session IDs ───────────────────────────────────────────────────────
     const copilotSessionId = session.sessionId;
@@ -632,7 +707,23 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     if (!capturedSessionId) {
       capturedSessionId = copilotSessionId;
     }
-
+    if (!taskClient && !cachedSession) {
+      cachedSession = {
+        session,
+        scope: sessionScope,
+        model: options.model || (providerSessionId ? null : model),
+        busy: true,
+        idleTimer: null,
+        closing: null,
+      };
+      cachedCopilotSessions.set(copilotSessionId, cachedSession);
+      const entry = cachedSession;
+      entry.unsubscribeShutdown = session.on('session.shutdown', () => {
+        disconnectCachedCopilotSession(entry).catch((error) => {
+          console.error('[copilot-sdk] Failed to disconnect terminated session:', error);
+        });
+      });
+    }
     // Copilot owns the transcript. Keep only a reference to its native event log.
     const nativeEventsPath = getCopilotEventsPath(copilotSessionId);
     jsonlPath = forkHistoryPath
@@ -655,6 +746,7 @@ export async function queryCopilotSDK(command, options = {}, ws) {
       console.log('[copilot-sdk] Session registered in DB');
     };
     registerSession();
+    abortController.signal.throwIfAborted();
     const registerPersistedTranscript = () => {
       if (
         jsonlPath !== nativeEventsPath
@@ -680,9 +772,12 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     // ── Stream events ─────────────────────────────────────────────────────────
     const accumulatedTextByMessage = new Map();
     const pendingInternalTools = new Map();
+    const subscribe = (...args) => {
+      turnSubscriptions.push(session.on(...args));
+    };
 
     // Register streaming event listeners BEFORE send().
-    session.on('assistant.message_delta', (event) => {
+    subscribe('assistant.message_delta', (event) => {
       const delta = event?.data?.deltaContent || '';
       if (!delta) return;
       const messageId = event?.data?.messageId || 'default';
@@ -699,7 +794,7 @@ export async function queryCopilotSDK(command, options = {}, ws) {
       }));
     });
 
-    session.on('assistant.message', (event) => {
+    subscribe('assistant.message', (event) => {
       const finalContent = event?.data?.content || '';
       const messageId = event?.data?.messageId || 'default';
       const streamed = accumulatedTextByMessage.get(messageId) || '';
@@ -743,7 +838,7 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     // The SDK emits `tool.execution_start` / `tool.execution_complete` — the
     // earlier draft listened for `tool.invocation_started/finished` which never
     // fire, so tool activity silently disappeared during Copilot responses.
-    session.on('tool.execution_start', (event) => {
+    subscribe('tool.execution_start', (event) => {
       const t = event?.data;
       if (!t) return;
       if (t.toolName === 'download' || t.toolName === 'image') {
@@ -759,7 +854,7 @@ export async function queryCopilotSDK(command, options = {}, ws) {
       }));
     });
 
-    session.on('tool.execution_complete', (event) => {
+    subscribe('tool.execution_complete', (event) => {
       const t = event?.data;
       if (!t) return;
       const rawContent = t.result?.detailedContent
@@ -793,10 +888,7 @@ export async function queryCopilotSDK(command, options = {}, ws) {
       }
     });
 
-    // Send the prompt, then wait for session.idle.
-    // We register the idle listener AFTER awaiting send() so that the initial
-    // idle event emitted right after createSession/resumeSession is already past
-    // and we only catch the idle that signals the end of this turn.
+    // A live session can finish quickly, so observe idle before sending the turn.
     console.log('[copilot-sdk] Calling session.send()...');
     const attachments = buildCopilotAttachments(options);
     let rejectSessionError;
@@ -804,16 +896,28 @@ export async function queryCopilotSDK(command, options = {}, ws) {
       rejectSessionError = reject;
     });
     // Native errors can arrive before send() resolves and need not be followed by idle.
-    const unsubscribeError = session.on('session.error', (event) => {
+    subscribe('session.error', (event) => {
       sessionErrorEvent = event;
       rejectSessionError(new Error(event?.data?.message || 'Copilot session failed'));
     });
-    let unsubscribeIdle;
-    let unsubscribeAll;
+    const sessionIdle = new Promise((resolve) => {
+      subscribe('session.idle', () => {
+        console.log('[copilot-sdk] session.idle received — resolving');
+        resolve(undefined);
+      });
+    });
+    subscribe((event) => {
+      console.log('[copilot-sdk] event:', event.type, JSON.stringify(event.data)?.slice(0, 100));
+    });
     let onAbort;
+    const sessionAborted = new Promise((_, reject) => {
+      onAbort = () => reject(abortController.signal.reason);
+      abortController.signal.addEventListener('abort', onAbort, { once: true });
+    });
     try {
       await Promise.race([
         sessionError,
+        sessionAborted,
         Promise.resolve().then(() => session.send({
           prompt: promptToSend,
           ...(attachments.length > 0 ? { attachments } : {}),
@@ -822,58 +926,48 @@ export async function queryCopilotSDK(command, options = {}, ws) {
       registerPersistedTranscript();
       console.log('[copilot-sdk] session.send() resolved, now waiting for session.idle');
 
-      const sessionIdle = new Promise((resolve) => {
-        onAbort = () => {
-          session.disconnect().catch(() => {});
-          resolve(undefined);
-        };
-        abortController.signal.addEventListener('abort', onAbort, { once: true });
-        unsubscribeAll = session.on((event) => {
-          console.log('[copilot-sdk] event:', event.type, JSON.stringify(event.data)?.slice(0, 100));
-        });
-        unsubscribeIdle = session.on('session.idle', () => {
-          console.log('[copilot-sdk] session.idle received — resolving');
-          resolve(undefined);
-        });
-      });
-      await Promise.race([sessionError, sessionIdle]);
+      await Promise.race([sessionError, sessionAborted, sessionIdle]);
       registerPersistedTranscript();
     } finally {
-      unsubscribeError();
-      unsubscribeIdle?.();
-      unsubscribeAll?.();
-      if (onAbort) abortController.signal.removeEventListener('abort', onAbort);
+      abortController.signal.removeEventListener('abort', onAbort);
     }
 
     // ── Complete ──────────────────────────────────────────────────────────────
-    const wasAborted = abortController.signal.aborted;
+    abortController.signal.throwIfAborted();
+    keepCachedSession = true;
     send(createNormalizedMessage({
       kind: 'complete',
-      exitCode: wasAborted ? 130 : 0,
+      exitCode: 0,
       sessionId: capturedSessionId,
       provider: 'copilot',
     }));
 
-    if (wasAborted) {
-      notifyRunStopped({ writer: ws, sessionId: capturedSessionId, provider: 'copilot' });
-    } else {
-      void refreshCopilotSessionSummary(copilotSessionId, send).catch((error) => {
-        console.error('[copilot-sdk] Failed to refresh delayed session summary:', error);
-      });
-    }
+    void refreshCopilotSessionSummary(copilotSessionId, send).catch((error) => {
+      console.error('[copilot-sdk] Failed to refresh delayed session summary:', error);
+    });
 
-    console.log(`[copilot-sdk] Session ${capturedSessionId?.slice(0, 8)} complete (aborted=${wasAborted})`);
+    console.log(`[copilot-sdk] Session ${capturedSessionId?.slice(0, 8)} complete (aborted=false)`);
   } catch (err) {
-    const wasAborted = abortController.signal.aborted && err === abortController.signal.reason;
+    let error = err;
+    let wasAborted = abortController.signal.aborted && err === abortController.signal.reason;
+    if (wasAborted && session) {
+      try {
+        await session.abort();
+        keepCachedSession = true;
+      } catch (abortError) {
+        error = abortError;
+        wasAborted = false;
+      }
+    }
     if (wasAborted) {
       notifyRunStopped({ writer: ws, sessionId: capturedSessionId || sessionId, provider: 'copilot' });
     } else {
-      console.error('[copilot-sdk] Error:', err.message);
+      console.error('[copilot-sdk] Error:', error.message);
       send(createNormalizedMessage({
         id: sessionErrorEvent?.id,
         timestamp: sessionErrorEvent?.timestamp,
         kind: 'error',
-        content: err.message,
+        content: error.message,
         sessionId: capturedSessionId || sessionId,
         provider: 'copilot',
       }));
@@ -886,6 +980,24 @@ export async function queryCopilotSDK(command, options = {}, ws) {
       provider: 'copilot',
     }));
   } finally {
+    for (const unsubscribe of turnSubscriptions) unsubscribe();
+    if (cachedSession) {
+      if (keepCachedSession && cachedCopilotSessions.get(session.sessionId) === cachedSession) {
+        releaseCachedCopilotSession(cachedSession);
+      } else {
+        try {
+          await disconnectCachedCopilotSession(cachedSession);
+        } catch (error) {
+          console.error('[copilot-sdk] Failed to disconnect cached session:', error);
+        }
+      }
+    } else if (session && !taskClient) {
+      try {
+        await session.disconnect();
+      } catch (error) {
+        console.error('[copilot-sdk] Failed to disconnect session:', error);
+      }
+    }
     if (capturedSessionId && activeSessions.get(capturedSessionId) === activeEntry) {
       activeSessions.delete(capturedSessionId);
     }

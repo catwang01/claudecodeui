@@ -94,6 +94,7 @@ import { projectsDb } from './modules/database/index.js';
 import { clearFetchHistoryCache } from './providers/claude/adapter.js';
 import { queryClaudeSDK, abortClaudeSDKSession, isClaudeSDKSessionActive, getClaudeSDKSessionStartTime, getActiveClaudeSDKSessions, resolveToolApproval, getPendingApprovalsForSession, reconnectSessionWriter } from './claude-sdk.js';
 let queryCopilotSDK, abortCopilotSession, isCopilotSessionActive, getCopilotSessionStartTime, getActiveCopilotSessions, listCopilotModels, resolveCopilotSessionId;
+let clearCopilotSessionCache;
 try {
   const copilotModule = await import('./copilot-sdk.js');
   queryCopilotSDK = copilotModule.queryCopilotSDK;
@@ -103,6 +104,7 @@ try {
   getActiveCopilotSessions = copilotModule.getActiveCopilotSessions;
   listCopilotModels = copilotModule.listCopilotModels;
   resolveCopilotSessionId = copilotModule.resolveCopilotSessionId;
+  clearCopilotSessionCache = copilotModule.clearCopilotSessionCache;
 } catch (e) {
   console.warn('[copilot-sdk] @github/copilot-sdk not available, Copilot features disabled:', e.message);
   queryCopilotSDK = async () => { throw new Error('Copilot SDK not available'); };
@@ -3227,6 +3229,11 @@ async function startServer() {
         const shutdownPlugins = async () => {
             stopScheduledTaskService();
             stopAllTapSessions();
+            try {
+                await clearCopilotSessionCache?.();
+            } catch (error) {
+                console.error('[copilot-sdk] Failed to clear session cache on shutdown:', error);
+            }
             await stopAllPlugins();
             process.exit(0);
         };
