@@ -313,7 +313,11 @@ export function useSidebarController({
             scannedProjects: number;
             totalProjects: number;
           };
-          accumulated.push(data.projectResult);
+          const existingIndex = accumulated.findIndex(
+            project => project.projectName === data.projectResult.projectName,
+          );
+          if (existingIndex === -1) accumulated.push(data.projectResult);
+          else accumulated[existingIndex] = data.projectResult;
           totalMatches = data.totalMatches;
           setConversationResults({ results: [...accumulated], totalMatches, query });
           setSearchProgress({ scannedProjects: data.scannedProjects, totalProjects: data.totalProjects });

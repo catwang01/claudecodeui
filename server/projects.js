@@ -72,6 +72,7 @@ import { projectsDb, sessionsDb } from './modules/database/index.js';
 import { canonicalizeProjectPath } from './modules/database/repositories/projects.db.js';
 import { claudeSessionSynchronizer } from './modules/providers/list/claude/claude-session-synchronizer.provider.js';
 import { matchesExcludePattern } from '../shared/excludePatterns.js';
+import { findConversationCandidates } from './utils/conversation-search-candidates.js';
 
 /**
  * Reads project exclude patterns from the first user's settings (server-side).
@@ -3026,7 +3027,12 @@ async function searchConversations(query, limit = 50, onProjectResult = null, si
     : excludePatterns;
   if (words.length === 0) return { results: [], totalMatches: 0, query: safeQuery };
 
-  const excludedSessionIds = buildExcludedSessionIds('claude');
+  const excludedSessionIds = new Set(buildExcludedSessionIds('claude'));
+  for (const row of sessionsDb.getArchivedSessions()) {
+    if (row.provider === 'claude') excludedSessionIds.add(row.session_id);
+  }
+  const excludedCopilotSessionIds = buildExcludedSessionIds('copilot');
+  const excludedCodexSessionIds = buildExcludedSessionIds('codex');
 
   const isAborted = () => signal?.aborted === true;
 
@@ -3049,7 +3055,10 @@ async function searchConversations(query, limit = 50, onProjectResult = null, si
   const extractText = extractTextFromContent;
 
   const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const wordPatterns = words.map(w => new RegExp(`(?<!\\p{L})${escapeRegex(w)}(?!\\p{L})`, 'u'));
+  const wordPatternSources = words.map(word => /\p{Script=Han}/u.test(word)
+    ? escapeRegex(word)
+    : `(?<!\\p{L})${escapeRegex(word)}(?!\\p{L})`);
+  const wordPatterns = wordPatternSources.map(source => new RegExp(source, 'u'));
   const allWordsMatch = (textLower) => {
     return wordPatterns.every(p => p.test(textLower));
   };
@@ -3057,12 +3066,12 @@ async function searchConversations(query, limit = 50, onProjectResult = null, si
   const buildSnippet = (text, textLower, snippetLen = 150) => {
     let firstIndex = -1;
     let firstWordLen = 0;
-    for (const w of words) {
-      const re = new RegExp(`(?<!\\p{L})${escapeRegex(w)}(?!\\p{L})`, 'u');
+    for (const source of wordPatternSources) {
+      const re = new RegExp(source, 'u');
       const m = re.exec(textLower);
       if (m && (firstIndex === -1 || m.index < firstIndex)) {
         firstIndex = m.index;
-        firstWordLen = w.length;
+        firstWordLen = m[0].length;
       }
     }
     if (firstIndex === -1) firstIndex = 0;
@@ -3075,11 +3084,11 @@ async function searchConversations(query, limit = 50, onProjectResult = null, si
     snippet = prefix + snippet + suffix;
     const snippetLower = snippet.toLowerCase();
     const highlights = [];
-    for (const word of words) {
-      const re = new RegExp(`(?<!\\p{L})${escapeRegex(word)}(?!\\p{L})`, 'gu');
+    for (const source of wordPatternSources) {
+      const re = new RegExp(source, 'gu');
       let match;
       while ((match = re.exec(snippetLower)) !== null) {
-        highlights.push({ start: match.index, end: match.index + word.length });
+        highlights.push({ start: match.index, end: match.index + match[0].length });
       }
     }
     highlights.sort((a, b) => a.start - b.start);
@@ -3096,168 +3105,267 @@ async function searchConversations(query, limit = 50, onProjectResult = null, si
   };
 
   try {
-    await fs.access(claudeDir);
-    const entries = await fs.readdir(claudeDir, { withFileTypes: true });
-    const projectDirs = entries.filter(e => e.isDirectory());
+    const projectRows = projectsDb.getAllProjectRows();
+    const projectDirs = projectRows.filter(row => !row.isArchived).map(row => ({
+      name: row.claude_dir_name || pathToClaudeProjectName(row.project_path),
+      projectPath: row.project_path,
+      displayName: row.custom_project_name,
+    }));
+    // Include unindexed history without rediscovering archived project directories.
+    const knownProjectNames = new Set(projectRows.map(row =>
+      row.claude_dir_name || pathToClaudeProjectName(row.project_path)));
+    try {
+      const entries = await fs.readdir(claudeDir, { withFileTypes: true });
+      projectDirs.push(...entries.filter(entry => entry.isDirectory() && !knownProjectNames.has(entry.name)));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
     let scannedProjects = 0;
-    const totalProjects = projectDirs.length;
+    const totalProjects = new Set(projectDirs.map(project => project.name)).size;
+    const scannedProjectNames = new Set();
+    const projectResultsByName = new Map();
+    const searchProjects = [];
+    const sources = [];
+    const markProject = projectName => {
+      scannedProjectNames.add(projectName);
+      scannedProjects = scannedProjectNames.size;
+    };
+    const publishProject = projectResult => {
+      if (!results.includes(projectResult)) results.push(projectResult);
+      onProjectResult?.({
+        projectResult: { ...projectResult, sessions: [...projectResult.sessions] },
+        totalMatches, scannedProjects, totalProjects,
+      });
+    };
 
     for (const projectEntry of projectDirs) {
       if (totalMatches >= safeLimit || isAborted()) break;
 
       const projectName = projectEntry.name;
       const projectDir = path.join(claudeDir, projectName);
-      const actualDir = await extractProjectDirectory(projectName).catch(() => null);
+      const actualDir = projectEntry.projectPath || await extractProjectDirectory(projectName);
 
       if (actualDir && matchesExcludePattern(actualDir, allExcludePatterns)) {
-        scannedProjects++;
+        markProject(projectName);
         continue;
       }
 
-      const displayName = (actualDir && projectsDb.getProjectPath(actualDir)?.custom_project_name)
-        || await generateDisplayName(projectName);
+      const displayName = projectEntry.displayName
+        || await generateDisplayName(projectName, actualDir);
 
       let files;
       try {
         files = await fs.readdir(projectDir);
-      } catch {
-        continue;
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        files = [];
       }
 
-      const jsonlFiles = files.filter(
+      const indexedRows = actualDir ? sessionsDb.getSessionsByProjectPath(actualDir) : [];
+      const indexedById = new Map(indexedRows.map(row => [row.session_id, row]));
+      const sessionFiles = files.filter(
         file => file.endsWith('.jsonl') && !file.startsWith('agent-')
-      );
+      ).map(file => ({
+        sessionId: file.slice(0, -6),
+        provider: 'claude',
+        filePath: path.join(projectDir, file),
+        summary: indexedById.get(file.slice(0, -6))?.custom_name
+          || indexedById.get(file.slice(0, -6))?.generated_summary,
+        updatedAt: indexedById.get(file.slice(0, -6))?.updated_at,
+      }));
+      if (actualDir) {
+        for (const row of indexedRows) {
+          if (row.provider !== 'copilot' || !row.jsonl_path) continue;
+          sessionFiles.push({
+            sessionId: row.session_id,
+            provider: 'copilot',
+            filePath: row.jsonl_path,
+            summary: row.custom_name || row.generated_summary,
+            updatedAt: row.updated_at,
+          });
+        }
+      }
 
-      const projectResult = {
-        projectName,
-        projectDisplayName: displayName,
-        sessions: []
-      };
+      let projectResult = projectResultsByName.get(projectName);
+      if (!projectResult) {
+        projectResult = { projectName, projectDisplayName: displayName, sessions: [] };
+        projectResultsByName.set(projectName, projectResult);
+      }
+      searchProjects.push({ actualDir, projectResult });
+      sources.push(...sessionFiles
+        .filter(source => !(source.provider === 'copilot' ? excludedCopilotSessionIds : excludedSessionIds).has(source.sessionId))
+        .map(source => ({ ...source, projectResult })));
+    }
 
-      for (const file of jsonlFiles) {
-        if (totalMatches >= safeLimit || isAborted()) break;
+    if (isAborted() || searchProjects.length === 0) return { results, totalMatches, query: safeQuery };
+    const projectsByPath = new Map(searchProjects.map(project => [
+      normalizeComparablePath(project.actualDir), project,
+    ]));
+    for (const filePath of await findCodexJsonlFiles(path.join(os.homedir(), '.codex', 'sessions'))) {
+      sources.push({ provider: 'codex', filePath });
+    }
+    sources.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
+    const sourcesByPath = new Map();
+    for (const source of sources) {
+      const key = normalizeComparablePath(source.filePath);
+      if (!sourcesByPath.has(key)) sourcesByPath.set(key, source);
+    }
 
-        // Skip the whole file when its session is excluded (file-level filter).
-        // Entry-level filtering is unreliable because the SDK rewrites a forked file using
-        // the source session's ID instead of the fork ID.
-        const fileSessionId = file.replace('.jsonl', '');
-        if (excludedSessionIds.has(fileSessionId)) continue;
-
-        const filePath = path.join(projectDir, file);
-        // Use filename as the canonical sessionId — avoids duplicates caused by
-        // the SDK writing source-session IDs into fork files.
-        let fileSummary = null;
-        const pendingSummaries = new Map();
-        let fileLastMessages = {};
-        const fileMatches = [];
-
-        let _sfStream = null, _sfRl = null, _sfClosed = false, _sfClosedP = null;
+    for await (const candidate of findConversationCandidates(
+      [...sourcesByPath.values()].map(source => source.filePath), words, signal
+    )) {
+      if (totalMatches >= safeLimit || isAborted()) break;
+      let source = sourcesByPath.get(normalizeComparablePath(candidate));
+      if (source.provider === 'codex') {
+        let meta;
         try {
-          _sfStream = fsSync.createReadStream(filePath);
-          _sfClosedP = new Promise(resolve => {
-            _sfStream.once('close', () => { _sfClosed = true; resolve(); });
-          });
-          _sfRl = readline.createInterface({
-            input: _sfStream,
-            crlfDelay: Infinity
-          });
+          meta = await readFirstCodexSessionMeta(source.filePath);
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+          console.warn(`[searchConversations] Transcript no longer exists: ${source.filePath}`);
+          continue;
+        }
+        const project = projectsByPath.get(normalizeComparablePath(meta?.cwd));
+        if (!project || !meta?.id) continue;
+        source = { ...source, sessionId: meta.id, projectResult: project.projectResult };
+      }
+      const projectResult = source.projectResult;
 
-          for await (const line of _sfRl) {
-            if (totalMatches >= safeLimit || isAborted()) break;
-            if (!line.trim()) continue;
+      // Skip the whole file when its session is excluded (file-level filter).
+      // Entry-level filtering is unreliable because the SDK rewrites a forked file using
+      // the source session's ID instead of the fork ID.
+      const fileSessionId = source.sessionId;
+      const excludedIds = source.provider === 'copilot' ? excludedCopilotSessionIds
+        : source.provider === 'codex' ? excludedCodexSessionIds : excludedSessionIds;
+      if (excludedIds.has(fileSessionId)) continue;
 
-            let entry;
-            try {
-              entry = JSON.parse(line);
-            } catch {
-              continue;
-            }
+      const filePath = source.filePath;
+      // Use filename as the canonical sessionId — avoids duplicates caused by
+      // the SDK writing source-session IDs into fork files.
+      let fileSummary = source.summary;
+      const pendingSummaries = new Map();
+      let fileLastMessages = {};
+      const fileMatches = [];
 
-            if (entry.type === 'summary' && entry.summary) {
-              fileSummary = entry.summary;
-            }
+      let _sfStream = null, _sfRl = null, _sfClosed = false, _sfClosedP = null;
+      try {
+        _sfStream = fsSync.createReadStream(filePath);
+        _sfClosedP = new Promise(resolve => {
+          _sfStream.once('close', () => { _sfClosed = true; resolve(); });
+        });
+        _sfRl = readline.createInterface({
+          input: _sfStream,
+          crlfDelay: Infinity
+        });
 
-            // Apply pending summary via leafUuid/parentUuid chain
-            if (!fileSummary && entry.leafUuid) {
-              pendingSummaries.set(entry.leafUuid, entry.summary);
-            }
-            if (!fileSummary && entry.parentUuid) {
-              const pending = pendingSummaries.get(entry.parentUuid);
-              if (pending) fileSummary = pending;
-            }
+        for await (const line of _sfRl) {
+          if (totalMatches >= safeLimit || isAborted()) break;
+          if (!line.trim()) continue;
 
-            // Track last user/assistant message for fallback title
-            if (entry.message?.content && !entry.isApiErrorMessage) {
-              const role = entry.message.role;
-              if (role === 'user' || role === 'assistant') {
-                const text = extractText(entry.message.content);
-                if (text && !isSystemMessage(text) && !(role === 'user' && isSubAgentEntry(entry))) {
-                  if (role === 'user') fileLastMessages.user = text;
-                  else fileLastMessages.assistant = text;
-                }
-              }
-            }
-
-            if (!entry.message?.content) continue;
-            if (entry.message.role !== 'user' && entry.message.role !== 'assistant') continue;
-            if (entry.isApiErrorMessage) continue;
-
-            const text = extractText(entry.message.content);
-            if (!text || isSystemMessage(text)) continue;
-
-            const textLower = text.toLowerCase();
-            if (!allWordsMatch(textLower)) continue;
-
-            if (fileMatches.length < 2) {
-              const { snippet, highlights } = buildSnippet(text, textLower);
-              fileMatches.push({
-                role: entry.message.role,
-                snippet,
-                highlights,
-                timestamp: entry.timestamp || null,
-                provider: 'claude',
-                messageUuid: entry.uuid || null
-              });
-              totalMatches++;
+          let entry;
+          try {
+            entry = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (source.provider === 'copilot' && (entry.type === 'user.message' || entry.type === 'assistant.message')) {
+            entry.message = {
+              role: entry.type === 'user.message' ? 'user' : 'assistant',
+              content: entry.data?.content,
+            };
+          }
+          if (source.provider === 'codex') {
+            const payload = entry.payload;
+            if (entry.type === 'event_msg' && isVisibleCodexUserMessage(payload)) {
+              entry.message = { role: 'user', content: payload.message };
+            } else if (entry.type === 'response_item' && payload?.type === 'message') {
+              entry.message = {
+                role: payload.role,
+                content: Array.isArray(payload.content) ? payload.content
+                  .filter(part => part.type === 'input_text' || part.type === 'output_text')
+                  .map(part => ({ type: 'text', text: part.text })) : [],
+              };
             }
           }
-        } catch {
-          // continue after finally
-        } finally {
-          if (_sfRl) _sfRl.close();
-          if (_sfStream) _sfStream.destroy();
-          if (!_sfClosed && _sfClosedP) await _sfClosedP;
-        }
 
-        if (fileMatches.length > 0) {
-          const lastMsg = fileLastMessages.user || fileLastMessages.assistant;
-          projectResult.sessions.push({
-            sessionId: fileSessionId,
-            provider: 'claude',
-            sessionSummary: fileSummary || (lastMsg
-              ? (lastMsg.length > 50 ? lastMsg.substring(0, 50) + '...' : lastMsg)
-              : 'New Session'),
-            matches: fileMatches
-          });
+          if (entry.type === 'summary' && entry.summary) {
+            fileSummary = entry.summary;
+          }
+
+          // Apply pending summary via leafUuid/parentUuid chain
+          if (!fileSummary && entry.leafUuid) {
+            pendingSummaries.set(entry.leafUuid, entry.summary);
+          }
+          if (!fileSummary && entry.parentUuid) {
+            const pending = pendingSummaries.get(entry.parentUuid);
+            if (pending) fileSummary = pending;
+          }
+
+          // Track last user/assistant message for fallback title
+          if (entry.message?.content && !entry.isApiErrorMessage) {
+            const role = entry.message.role;
+            if (role === 'user' || role === 'assistant') {
+              const text = extractText(entry.message.content);
+              if (text && !isSystemMessage(text) && !(role === 'user' && isSubAgentEntry(entry))) {
+                if (role === 'user') fileLastMessages.user = text;
+                else fileLastMessages.assistant = text;
+              }
+            }
+          }
+
+          if (!entry.message?.content) continue;
+          if (entry.message.role !== 'user' && entry.message.role !== 'assistant') continue;
+          if (entry.isApiErrorMessage) continue;
+
+          const text = extractText(entry.message.content);
+          if (!text || isSystemMessage(text)) continue;
+
+          const textLower = text.toLowerCase();
+          if (!allWordsMatch(textLower)) continue;
+
+          if (fileMatches.length < 2) {
+            const { snippet, highlights } = buildSnippet(text, textLower);
+            fileMatches.push({
+              role: entry.message.role,
+              snippet,
+              highlights,
+              timestamp: entry.timestamp || null,
+              provider: source.provider,
+              messageUuid: entry.uuid || entry.id || null
+            });
+            totalMatches++;
+            if (fileMatches.length === 2 && fileSummary) break;
+          }
         }
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        console.warn(`[searchConversations] Transcript no longer exists: ${filePath}`);
+      } finally {
+        if (_sfRl) _sfRl.close();
+        if (_sfStream) _sfStream.destroy();
+        if (!_sfClosed && _sfClosedP) await _sfClosedP;
       }
 
-      // Search Codex sessions for this project
-      try {
-        const actualProjectDir = await extractProjectDirectory(projectName);
-        if (actualProjectDir && !isAborted() && totalMatches < safeLimit) {
-          await searchCodexSessionsForProject(
-            actualProjectDir, projectResult, words, allWordsMatch, extractText, isSystemMessage,
-            buildSnippet, safeLimit, () => totalMatches, (n) => { totalMatches += n; }, isAborted
-          );
-        }
-      } catch {
-        // Skip codex search errors
+      if (fileMatches.length > 0) {
+        const lastMsg = fileLastMessages.user || fileLastMessages.assistant;
+        projectResult.sessions.push({
+          sessionId: fileSessionId,
+          provider: source.provider,
+          sessionSummary: fileSummary || (lastMsg
+            ? (lastMsg.length > 50 ? lastMsg.substring(0, 50) + '...' : lastMsg)
+            : 'New Session'),
+          matches: fileMatches
+        });
+        publishProject(projectResult);
       }
+    }
 
+    for (const { actualDir, projectResult } of searchProjects) {
+      if (totalMatches >= safeLimit || isAborted()) break;
+      const previousSessionCount = projectResult.sessions.length;
       // Search Gemini sessions for this project
       try {
-        const actualProjectDir = await extractProjectDirectory(projectName);
+        const actualProjectDir = actualDir;
         if (actualProjectDir && !isAborted() && totalMatches < safeLimit) {
           await searchGeminiSessionsForProject(
             actualProjectDir, projectResult, words, allWordsMatch,
@@ -3268,139 +3376,19 @@ async function searchConversations(query, limit = 50, onProjectResult = null, si
         // Skip gemini search errors
       }
 
-      scannedProjects++;
-      if (projectResult.sessions.length > 0) {
-        results.push(projectResult);
-        if (onProjectResult) {
-          onProjectResult({ projectResult, totalMatches, scannedProjects, totalProjects });
-        }
+      markProject(projectResult.projectName);
+      if (projectResult.sessions.length > previousSessionCount) {
+        publishProject(projectResult);
       } else if (onProjectResult && scannedProjects % 10 === 0) {
         onProjectResult({ projectResult: null, totalMatches, scannedProjects, totalProjects });
       }
     }
-  } catch {
-    // claudeDir doesn't exist
+  } catch (error) {
+    console.error('[searchConversations] Search failed:', error);
+    throw error;
   }
 
   return { results, totalMatches, query: safeQuery };
-}
-
-async function searchCodexSessionsForProject(
-  projectPath, projectResult, words, allWordsMatch, extractText, isSystemMessage,
-  buildSnippet, limit, getTotalMatches, addMatches, isAborted
-) {
-  const normalizedProjectPath = normalizeComparablePath(projectPath);
-  if (!normalizedProjectPath) return;
-  const codexSessionsDir = path.join(os.homedir(), '.codex', 'sessions');
-  try {
-    await fs.access(codexSessionsDir);
-  } catch {
-    return;
-  }
-
-  const jsonlFiles = await findCodexJsonlFiles(codexSessionsDir);
-
-  for (const filePath of jsonlFiles) {
-    if (getTotalMatches() >= limit || isAborted()) break;
-
-    try {
-      // First pass: read session_meta to check project path match
-      let sessionMeta = null;
-      {
-        const _fs1 = fsSync.createReadStream(filePath);
-        const _rl1 = readline.createInterface({ input: _fs1, crlfDelay: Infinity });
-        let _c1 = false;
-        const _cp1 = new Promise(r => { _fs1.once('close', () => { _c1 = true; r(); }); });
-        try {
-          for await (const line of _rl1) {
-            if (!line.trim()) continue;
-            try {
-              const entry = JSON.parse(line);
-              if (entry.type === 'session_meta' && entry.payload) {
-                sessionMeta = entry.payload;
-                break;
-              }
-            } catch { continue; }
-          }
-        } finally {
-          _rl1.close(); _fs1.destroy(); if (!_c1) await _cp1;
-        }
-      }
-
-      // Skip sessions that don't belong to this project
-      if (!sessionMeta) continue;
-      const sessionProjectPath = normalizeComparablePath(sessionMeta.cwd);
-      if (sessionProjectPath !== normalizedProjectPath) continue;
-
-      // Second pass: re-read file to find matching messages
-      const _fs2 = fsSync.createReadStream(filePath);
-      const _rl2 = readline.createInterface({ input: _fs2, crlfDelay: Infinity });
-      let _c2 = false;
-      const _cp2 = new Promise(r => { _fs2.once('close', () => { _c2 = true; r(); }); });
-      let lastUserMessage = null;
-      const matches = [];
-
-      try {
-        for await (const line of _rl2) {
-          if (getTotalMatches() >= limit || isAborted()) break;
-          if (!line.trim()) continue;
-
-          let entry;
-          try { entry = JSON.parse(line); } catch { continue; }
-
-          let text = null;
-          let role = null;
-
-          if (entry.type === 'event_msg' && entry.payload?.type === 'user_message' && entry.payload.message) {
-            text = entry.payload.message;
-            role = 'user';
-            lastUserMessage = text;
-          } else if (entry.type === 'response_item' && entry.payload?.type === 'message') {
-            const contentParts = entry.payload.content || [];
-            if (entry.payload.role === 'user') {
-              text = contentParts
-                .filter(p => p.type === 'input_text' && p.text)
-                .map(p => p.text)
-                .join(' ');
-              role = 'user';
-              if (text) lastUserMessage = text;
-            } else if (entry.payload.role === 'assistant') {
-              text = contentParts
-                .filter(p => p.type === 'output_text' && p.text)
-                .map(p => p.text)
-                .join(' ');
-              role = 'assistant';
-            }
-          }
-
-          if (!text || !role) continue;
-          const textLower = text.toLowerCase();
-          if (!allWordsMatch(textLower)) continue;
-
-          if (matches.length < 2) {
-            const { snippet, highlights } = buildSnippet(text, textLower);
-            matches.push({ role, snippet, highlights, timestamp: entry.timestamp || null, provider: 'codex' });
-            addMatches(1);
-          }
-        }
-      } finally {
-        _rl2.close(); _fs2.destroy(); if (!_c2) await _cp2;
-      }
-
-      if (matches.length > 0) {
-        projectResult.sessions.push({
-          sessionId: sessionMeta.id,
-          provider: 'codex',
-          sessionSummary: lastUserMessage
-            ? (lastUserMessage.length > 50 ? lastUserMessage.substring(0, 50) + '...' : lastUserMessage)
-            : 'Codex Session',
-          matches
-        });
-      }
-    } catch {
-      continue;
-    }
-  }
 }
 
 async function searchGeminiSessionsForProject(
