@@ -555,31 +555,46 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     copilotSession: null,
     abortController,
     startTime: Date.now(),
+    abortWriters: new Set(),
   };
   let taskClient = null;
   let session = null;
   let cachedSession = null;
   let keepCachedSession = false;
   let sessionErrorEvent = null;
+  let completion = null;
+  let terminalError = null;
   const turnSubscriptions = [];
 
-  const send = (msg) => {
+  const send = (msg, writer = ws) => {
     try {
       const msgObj = typeof msg === 'string' ? JSON.parse(msg) : msg;
       console.log('[copilot-sdk] send() kind:', msgObj?.kind, 'sessionId:', msgObj?.sessionId);
-      if (ws.isWebSocketWriter) {
-        ws.send(msg);
+      if (writer.isWebSocketWriter) {
+        writer.send(msg);
       } else {
-        ws.send(typeof msg === 'string' ? msg : JSON.stringify(msg));
+        writer.send(typeof msg === 'string' ? msg : JSON.stringify(msg));
       }
     } catch (err) {
       console.log('[copilot-sdk] send() error:', err.message);
     }
   };
 
+  const rejectBusyTurn = (busySessionId, startTime) => {
+    send(createNormalizedMessage({
+      kind: 'error',
+      content: `Copilot session ${busySessionId} is already processing a message`,
+      sessionId: capturedSessionId || busySessionId,
+      provider: 'copilot',
+      isProcessing: true,
+      startTime,
+    }));
+  };
+
   try {
     if (sessionId && activeSessions.has(sessionId)) {
-      throw new Error(`Copilot session ${sessionId} is already processing a message`);
+      rejectBusyTurn(sessionId, activeSessions.get(sessionId).startTime);
+      return;
     }
     if (capturedSessionId) activeSessions.set(capturedSessionId, activeEntry);
     const taskEnv = filterScheduledTaskEnv(options.env);
@@ -623,7 +638,8 @@ export async function queryCopilotSDK(command, options = {}, ws) {
         await cached.closing;
       } else if (cached) {
         if (cached.busy) {
-          throw new Error(`Copilot session ${providerSessionId} is already processing a message`);
+          rejectBusyTurn(providerSessionId, null);
+          return;
         }
         if (cached.scope !== sessionScope) {
           await disconnectCachedCopilotSession(cached);
@@ -718,7 +734,8 @@ export async function queryCopilotSDK(command, options = {}, ws) {
       };
       cachedCopilotSessions.set(copilotSessionId, cachedSession);
       const entry = cachedSession;
-      entry.unsubscribeShutdown = session.on('session.shutdown', () => {
+      entry.unsubscribeShutdown = session.on('session.shutdown', event => {
+        if (event.agentId) return;
         disconnectCachedCopilotSession(entry).catch((error) => {
           console.error('[copilot-sdk] Failed to disconnect terminated session:', error);
         });
@@ -897,11 +914,18 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     });
     // Native errors can arrive before send() resolves and need not be followed by idle.
     subscribe('session.error', (event) => {
+      if (event.agentId) return;
       sessionErrorEvent = event;
       rejectSessionError(new Error(event?.data?.message || 'Copilot session failed'));
     });
+    subscribe('session.shutdown', event => {
+      if (event.agentId) return;
+      sessionErrorEvent = event;
+      rejectSessionError(new Error('Copilot session shut down before the current request completed'));
+    });
     const sessionIdle = new Promise((resolve) => {
-      subscribe('session.idle', () => {
+      subscribe('session.idle', (event) => {
+        if (event.agentId) return;
         console.log('[copilot-sdk] session.idle received — resolving');
         resolve(undefined);
       });
@@ -935,15 +959,11 @@ export async function queryCopilotSDK(command, options = {}, ws) {
     // ── Complete ──────────────────────────────────────────────────────────────
     abortController.signal.throwIfAborted();
     keepCachedSession = true;
-    send(createNormalizedMessage({
+    completion = createNormalizedMessage({
       kind: 'complete',
       exitCode: 0,
       sessionId: capturedSessionId,
       provider: 'copilot',
-    }));
-
-    void refreshCopilotSessionSummary(copilotSessionId, send).catch((error) => {
-      console.error('[copilot-sdk] Failed to refresh delayed session summary:', error);
     });
 
     console.log(`[copilot-sdk] Session ${capturedSessionId?.slice(0, 8)} complete (aborted=false)`);
@@ -959,26 +979,24 @@ export async function queryCopilotSDK(command, options = {}, ws) {
         wasAborted = false;
       }
     }
-    if (wasAborted) {
-      notifyRunStopped({ writer: ws, sessionId: capturedSessionId || sessionId, provider: 'copilot' });
-    } else {
+    if (!wasAborted) {
       console.error('[copilot-sdk] Error:', error.message);
-      send(createNormalizedMessage({
+      terminalError = createNormalizedMessage({
         id: sessionErrorEvent?.id,
         timestamp: sessionErrorEvent?.timestamp,
         kind: 'error',
         content: error.message,
         sessionId: capturedSessionId || sessionId,
         provider: 'copilot',
-      }));
-      notifyRunFailed({ writer: ws, sessionId: capturedSessionId || sessionId, provider: 'copilot' });
+      });
     }
-    send(createNormalizedMessage({
+    completion = createNormalizedMessage({
       kind: 'complete',
       exitCode: wasAborted ? 130 : 1,
+      ...(wasAborted ? { aborted: true, success: true } : {}),
       sessionId: capturedSessionId || sessionId,
       provider: 'copilot',
-    }));
+    });
   } finally {
     for (const unsubscribe of turnSubscriptions) unsubscribe();
     if (cachedSession) {
@@ -1009,6 +1027,26 @@ export async function queryCopilotSDK(command, options = {}, ws) {
         console.warn('[copilot-sdk] Task client shutdown failed:', error);
       }
     }
+    if (terminalError) {
+      send(terminalError);
+      for (const writer of activeEntry.abortWriters) {
+        if (writer !== ws) send(terminalError, writer);
+      }
+      notifyRunFailed({ writer: ws, sessionId: capturedSessionId || sessionId, provider: 'copilot' });
+    } else if (completion?.aborted) {
+      notifyRunStopped({ writer: ws, sessionId: capturedSessionId || sessionId, provider: 'copilot' });
+    }
+    if (completion) {
+      send(completion);
+      for (const writer of activeEntry.abortWriters) {
+        if (writer !== ws) send(completion, writer);
+      }
+    }
+    if (completion?.exitCode === 0) {
+      void refreshCopilotSessionSummary(session.sessionId, send).catch((error) => {
+        console.error('[copilot-sdk] Failed to refresh delayed session summary:', error);
+      });
+    }
   }
 }
 
@@ -1017,11 +1055,13 @@ export async function queryCopilotSDK(command, options = {}, ws) {
 /**
  * Abort an active Copilot session.
  * @param {string} sessionId
+ * @param {object} [writer] - Receive the final acknowledgement after reconnecting.
  * @returns {boolean} true if the session was found and aborted
  */
-export function abortCopilotSession(sessionId) {
+export function abortCopilotSession(sessionId, writer) {
   const entry = activeSessions.get(sessionId);
   if (!entry) return false;
+  if (writer) entry.abortWriters.add(writer);
   entry.abortController.abort();
   return true;
 }
