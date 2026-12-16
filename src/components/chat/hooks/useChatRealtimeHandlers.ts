@@ -396,6 +396,14 @@ export function useChatRealtimeHandlers({
 
       case 'error': {
         const isMySession = !msg.sessionId || msg.sessionId === activeViewSessionId;
+        if (msg.isProcessing === true) {
+          onSessionProcessing?.(sid, msg.provider, msg.startTime ?? null);
+          if (isMySession) {
+            setIsLoading(true);
+            setCanAbortSession(true);
+          }
+          break;
+        }
         if (isMySession) {
           setIsLoading(false);
           setCanAbortSession(false);

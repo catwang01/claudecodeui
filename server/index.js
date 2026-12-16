@@ -2160,7 +2160,19 @@ function handleChatConnection(ws, request) {
                 } else if (provider === 'gemini') {
                     success = abortGeminiSession(data.sessionId);
                 } else if (provider === 'copilot') {
-                    success = abortCopilotSession(data.sessionId);
+                    success = abortCopilotSession(data.sessionId, writer);
+                    // The running query sends completion only after abort is acknowledged
+                    // and its active/busy state has been released.
+                    if (success) {
+                        writer.send(createNormalizedMessage({
+                            kind: 'status',
+                            text: 'Stopping current request...',
+                            canInterrupt: false,
+                            sessionId: data.sessionId,
+                            provider,
+                        }));
+                        return;
+                    }
                 } else {
                     // Use Claude Agents SDK
                     success = await abortClaudeSDKSession(data.sessionId);
