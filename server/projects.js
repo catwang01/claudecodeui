@@ -288,6 +288,32 @@ function scheduleSessionFileMeta(filePath) {
     .finally(() => _pendingFileMeta.delete(filePath));
 }
 
+function getSessionTitle(row, cached) {
+  const message = cached?.last_user_message || cached?.last_assistant_message;
+  return row.custom_name
+    || row.generated_summary
+    || cached?.generated_summary
+    || (message ? (message.length > 50 ? message.slice(0, 50) + '...' : message) : null);
+}
+
+async function refreshMissingSessionTitles(rows) {
+  const cacheMap = sessionFileCache.getBatch(rows.map(row => row.jsonl_path).filter(Boolean));
+  const paths = new Set(rows
+    .filter(row => {
+      if (!row.jsonl_path) return false;
+      const cached = cacheMap.get(row.jsonl_path);
+      return !cached?.session_id || !getSessionTitle(row, cached);
+    })
+    .map(row => row.jsonl_path));
+  await Promise.all([...paths].map(filePath => _runFileMeta(async () => {
+    try {
+      await getSessionFileMeta(filePath);
+    } catch (error) {
+      console.warn(`[WARN] Failed to refresh session title from ${filePath}:`, error.message);
+    }
+  })));
+}
+
 function makeTtlCache() {
   const store = new Map();    // key → { value, time }
   const inflight = new Map(); // key → Promise  (in-flight dedup)
@@ -682,6 +708,7 @@ async function getProjectData(dbProject, codexSessionsIndexRef, sessionExclusion
     .getSessionsByProjectPath(projectPath)
     .filter(row => row.provider === 'claude' && row.jsonl_path);
   const claudeRows = selectForkTreeRows(allClaudeRows, 'claude', 45);
+  await refreshMissingSessionTitles(claudeRows);
   const claudeSessions = buildSessionsFromCache(claudeRows);
   claudeSessions.sort((a, b) => new Date(b.lastActivity) - new Date(a.lastActivity));
 
@@ -746,6 +773,7 @@ async function getProjectData(dbProject, codexSessionsIndexRef, sessionExclusion
     .getSessionsByProjectPath(projectPath)
     .filter(row => row.provider === 'copilot' && row.jsonl_path);
   const copilotRows = selectForkTreeRows(allCopilotRows, 'copilot', 45);
+  await refreshMissingSessionTitles(copilotRows);
   const copilotSessions = dedupeCopilotSessionAliases(buildSessionsFromCache(copilotRows));
   copilotSessions.sort((a, b) => new Date(b.lastActivity) - new Date(a.lastActivity));
   applyCustomSessionNames(copilotSessions, 'copilot');
@@ -841,14 +869,7 @@ function surgicallyUpdateSession(cachedProject, sessionId) {
       : new Date(cached.updated_at || 0);
     session = {
       id: row.session_id,
-      summary: row.custom_name
-        || row.generated_summary
-        || cached.generated_summary
-        || (cached.last_user_message
-          ? (cached.last_user_message.length > 50
-            ? cached.last_user_message.slice(0, 50) + '...'
-            : cached.last_user_message)
-          : 'New Session'),
+      summary: getSessionTitle(row, cached) || 'New Session',
       messageCount: cached.message_count || 0,
       lastActivity,
       cwd: cached.cwd || '',
@@ -1228,7 +1249,7 @@ async function getSessions(projectName, limit = 5, offset = 0, preFilter = null,
       return getSessionsLegacy(projectName, limit, offset, preFilter);
     }
 
-    // Enrich each session from session_file_cache (no filesystem I/O)
+    await refreshMissingSessionTitles(sessionRows);
     const sessions = buildSessionsFromCache(sessionRows);
 
     sessions.sort((a, b) => new Date(b.lastActivity) - new Date(a.lastActivity));
@@ -1288,21 +1309,7 @@ async function getRecentSessions(limit = 50, offset = 0) {
   });
   const page = paginateRecentSessionRows(allRows, limit, offset);
   const sessions = [];
-  const cachedByPath = sessionFileCache.getBatch(
-    page.rows.map(row => row.jsonl_path).filter(Boolean)
-  );
-  const cachedBySessionId = sessionFileCache.getBatchBySessionIds(
-    page.rows.map(row => row.session_id)
-  );
-
-  await Promise.allSettled(page.rows.map(async row => {
-    if (!row.jsonl_path) return;
-    const cached = cachedByPath.get(row.jsonl_path)
-      || cachedBySessionId.get(row.session_id);
-    if (!cached?.session_id) {
-      await _runFileMeta(() => getSessionFileMeta(row.jsonl_path));
-    }
-  }));
+  await refreshMissingSessionTitles(page.rows);
 
   for (const provider of new Set(page.rows.map(row => row.provider))) {
     const providerRows = page.rows.filter(row => row.provider === provider);
@@ -1464,14 +1471,7 @@ function buildSessionsFromCache(rows) {
     sessions.push({
       id: row.session_id,
       transcriptPath: row.jsonl_path,
-      summary: row.custom_name
-        || row.generated_summary
-        || cached.generated_summary
-        || (cached.last_user_message
-          ? (cached.last_user_message.length > 50
-            ? cached.last_user_message.slice(0, 50) + '...'
-            : cached.last_user_message)
-          : 'New Session'),
+      summary: getSessionTitle(row, cached) || 'New Session',
       messageCount: cached.message_count || 0,
       lastActivity,
       cwd: cached.cwd || '',
@@ -1610,7 +1610,7 @@ async function getSessionFileMeta(filePath) {
   const cached = sessionFileCache.get(filePath);
 
   // Cache hit — file unchanged
-  if (cached && cached.file_size === currentSize) {
+  if (cached?.session_id && cached.file_size === currentSize) {
     return {
       sessionId: cached.session_id,
       cwd: cached.cwd,
@@ -1625,7 +1625,7 @@ async function getSessionFileMeta(filePath) {
 
   // Determine read range: read only the delta if file grew, full scan otherwise.
   // When file shrank (replaced), startOffset=0 and we must NOT inherit old cached values.
-  const isIncremental = cached && cached.file_size < currentSize;
+  const isIncremental = cached?.session_id && cached.file_size < currentSize;
   const startOffset = isIncremental ? cached.file_size : 0;
   const readSize = currentSize - startOffset;
 
@@ -1674,6 +1674,11 @@ async function getSessionFileMeta(filePath) {
           try {
             const e = JSON.parse(line);
             if (e.sessionId) { meta.sessionId = e.sessionId; meta.cwd = e.cwd || null; break; }
+            if (e.type === 'session_meta' && e.payload?.id) {
+              meta.sessionId = e.payload.id;
+              meta.cwd = e.payload.cwd || null;
+              break;
+            }
           } catch { /* skip malformed */ }
         }
       }
@@ -1716,6 +1721,10 @@ async function getSessionFileMeta(filePath) {
             meta.lastUserMessage = text.slice(0, 500);
             needUser = false;
           }
+        }
+        if (needUser && e.type === 'event_msg' && isVisibleCodexUserMessage(e.payload)) {
+          meta.lastUserMessage = e.payload.message.slice(0, 500);
+          needUser = false;
         }
         // Claude format: { message: { role: 'assistant', content: '...' } }
         if (needAssistant && e.message?.role === 'assistant' && e.message?.content && !e.isApiErrorMessage) {
