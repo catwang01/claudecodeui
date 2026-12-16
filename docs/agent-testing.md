@@ -39,6 +39,7 @@ try {
     node node_modules\vitest\vitest.mjs run `
         server\copilot-sdk.test.js `
         server\fork-session.test.js `
+        server\session-titles.test.js `
         src\components\chat\hooks\useChatRealtimeHandlers.test.ts
     if ($LASTEXITCODE -ne 0) { throw 'Copilot regressions failed' }
 } finally {
@@ -198,7 +199,33 @@ standalone CLI override. Clear an unintended override before spawning the app
 so the SDK uses its bundled compatible runtime. Do not upgrade packages or
 force an incompatible CLI without evidence.
 
-## 5. Real UI lifecycle acceptance
+## 5. Real UI acceptance
+
+### Session titles (no model request required)
+
+In the isolated preview database, use fixture transcripts outside native provider
+history directories. Seed a session with only its initialization event and populate
+its file-metadata cache. Confirm that it initially appears as `New Session`, then
+append a visible user message without clearing the cache.
+
+Cloned accounts retain project-exclusion patterns: ensure the fixture project is
+not excluded, and adjust settings only in the isolated database if needed. Desktop
+and mobile session-title elements can coexist in the DOM; browser assertions must
+select visible text rather than the first matching element.
+
+Check `/api/sessions/recent`, `/api/projects`, and the Claude project-session
+pagination route. The next list read must derive the title from the conversation
+instead of retaining the initialization-only cache. Confirm the same title in both
+Recent and Projects views after a page reload.
+
+Also verify that manual names and provider-generated titles remain unchanged,
+assistant-only conversations receive a fallback title, Codex internal context is
+not used as a title, and truly empty conversations retain the placeholder.
+Missing titles are repaired on selected list reads, not by indexing every
+transcript or rewriting native history. Regression coverage lives in
+`server/session-titles.test.js`.
+
+### Copilot turn lifecycle (real model request)
 
 With permission to make real model requests, sign in at the preview URL, select
 Copilot and an available model, then use a new conversation in a safe test
