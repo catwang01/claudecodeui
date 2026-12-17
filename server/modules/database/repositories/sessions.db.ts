@@ -149,6 +149,17 @@ export const sessionsDb = {
         .get(sessionId, provider);
       if (!target) return false;
 
+      // Preserve memberships before the native alias is deleted. A membership
+      // already attached to the managed identity takes precedence.
+      db.prepare(`
+        INSERT INTO favorite_group_sessions(user_id, group_id, session_id, provider)
+        SELECT m.user_id, m.group_id, ?, m.provider
+        FROM favorite_group_sessions m
+        JOIN sessions s ON s.session_id = m.session_id AND s.provider = m.provider
+        WHERE s.provider = ? AND s.provider_session_id = ? AND s.session_id <> ?
+        ON CONFLICT(user_id, session_id, provider) DO NOTHING
+      `).run(sessionId, provider, providerSessionId, sessionId);
+
       db.prepare(
         `DELETE FROM sessions
          WHERE provider = ? AND provider_session_id = ? AND session_id <> ?`

@@ -255,6 +255,11 @@ Memberships live in `favorite_group_sessions`, with a database uniqueness
 constraint on `(user_id, session_id, provider)`. Group archive does not set the
 source session's `isArchived` flag. No transcript rewrite or full-history index
 is involved.
+Copilot's native-to-managed ID reconciliation transfers favorite memberships in
+the same transaction before removing the native alias. If both identities were
+already saved, the existing managed identity's group takes precedence.
+Favorite tree hydration also resolves stored native fork IDs to their managed
+member IDs without rewriting the original fork metadata.
 
 Authenticated routes: `GET/POST /api/favorites`, `PATCH /api/favorites/:groupId`
 with `{ archived: boolean }`, `POST /api/favorites/:groupId/sessions` with

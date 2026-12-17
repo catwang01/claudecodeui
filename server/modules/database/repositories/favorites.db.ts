@@ -18,6 +18,7 @@ type FavoriteGroupRow = {
 type FavoriteMemberRow = {
   group_id: string;
   session_id: string;
+  provider_session_id: string | null;
   provider: string;
   project_path: string | null;
   jsonl_path: string | null;
@@ -53,7 +54,7 @@ export const favoritesDb = {
         'SELECT id, name, archived, created_at FROM favorite_groups WHERE user_id = ? ORDER BY created_at, rowid',
       ).all(userId) as FavoriteGroupRow[];
       const members = db.prepare(`
-        SELECT m.group_id, s.session_id, s.provider, s.project_path, s.jsonl_path,
+        SELECT m.group_id, s.session_id, s.provider_session_id, s.provider, s.project_path, s.jsonl_path,
                s.custom_name, s.generated_summary, s.updated_at, p.claude_dir_name
         FROM favorite_group_sessions m
         JOIN sessions s ON s.session_id = m.session_id AND s.provider = m.provider
