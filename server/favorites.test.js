@@ -114,6 +114,41 @@ test('rejects invalid names, nonexistent conversations and mismatched providers'
     .toThrow(expect.objectContaining({ status: 400 }));
 });
 
+test.each([false, true])('preserves favorite membership when Copilot aliases merge (managed already saved: %s)', async (managedAlreadySaved) => {
+  const { sessionsDb } = await import('./modules/database/index.js');
+  db.prepare("UPDATE sessions SET provider_session_id='parent' WHERE session_id='parent'").run();
+  db.prepare("INSERT INTO sessions(session_id,provider,custom_name) VALUES('managed','copilot','Managed session')").run();
+  const nativeGroup = favoritesDb.createGroup(1, 'Native group');
+  favoritesDb.addSession(1, nativeGroup.id, 'parent', 'copilot');
+  const managedGroup = managedAlreadySaved ? favoritesDb.createGroup(1, 'Managed group') : null;
+  if (managedGroup) favoritesDb.addSession(1, managedGroup.id, 'managed', 'copilot');
+
+  sessionsDb.bindProviderSessionId('managed', 'copilot', 'parent');
+
+  const groups = favoritesDb.getGroups(1);
+  const expectedGroupId = managedGroup?.id || nativeGroup.id;
+  expect(groups.find(group => group.id === expectedGroupId).sessions)
+    .toMatchObject([{ session_id: 'managed' }]);
+  expect(groups.flatMap(group => group.sessions)).toHaveLength(1);
+  expect(db.prepare("SELECT session_id FROM sessions WHERE session_id='parent'").get()).toBeUndefined();
+});
+
+test('preserves favorite fork nesting when both parent and child receive managed Copilot IDs', async () => {
+  const { sessionsDb } = await import('./modules/database/index.js');
+  db.exec("UPDATE sessions SET provider_session_id=session_id; INSERT INTO sessions(session_id,provider) VALUES('managed-parent','copilot'),('managed-child','copilot')");
+  db.prepare("INSERT OR REPLACE INTO session_fork_parents(fork_session_id,parent_session_id,provider) VALUES('child','parent','copilot')").run();
+  const group = favoritesDb.createGroup(1, 'Alias tree');
+  favoritesDb.addSession(1, group.id, 'parent', 'copilot');
+  favoritesDb.addSession(1, group.id, 'child', 'copilot');
+  sessionsDb.bindProviderSessionId('managed-parent', 'copilot', 'parent');
+  sessionsDb.bindProviderSessionId('managed-child', 'copilot', 'child');
+
+  const sessions = await getFavoriteSessions(favoritesDb.getGroups(1)[0].sessions);
+
+  expect(sessions).toHaveLength(2);
+  expect(sessions.find(session => session.id === 'managed-child').forkParentId).toBe('managed-parent');
+});
+
 test('returns only selected members and preserves their original fork relationships', async () => {
   const group = favoritesDb.createGroup(1, 'Fork investigation');
   db.prepare("INSERT OR REPLACE INTO session_fork_parents(fork_session_id,parent_session_id,provider) VALUES('child','parent','copilot')").run();

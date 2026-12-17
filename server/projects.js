@@ -1316,7 +1316,17 @@ export async function getFavoriteSessions(rows) {
     }));
     applyCustomSessionNames(sessions, provider);
     applyReadState(sessions, provider);
-    applyForkParentBatched(sessions, provider);
+    // Fork metadata can retain native IDs after the session rows are merged.
+    const aliases = providerRows
+      .filter(row => row.provider_session_id && row.provider_session_id !== row.session_id)
+      .map(row => ({ id: row.provider_session_id, managedId: row.session_id }));
+    applyForkParentBatched([...sessions, ...aliases], provider);
+    const aliasParents = new Map(aliases.map(alias => [alias.managedId, alias.forkParentId]));
+    const managedIds = new Map(aliases.map(alias => [alias.id, alias.managedId]));
+    for (const session of sessions) {
+      const parentId = session.forkParentId || aliasParents.get(session.id);
+      if (parentId) session.forkParentId = managedIds.get(parentId) || parentId;
+    }
     result.push(...sessions);
   }
   return result;
