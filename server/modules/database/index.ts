@@ -2,6 +2,7 @@ export { getConnection, closeConnection } from '@/modules/database/connection.js
 export * from '@/modules/database/repositories/users.js';
 export * from '@/modules/database/repositories/api-keys.js';
 export * from '@/modules/database/repositories/sessions.db.js';
+export * from '@/modules/database/repositories/favorites.db.js';
 export * from '@/modules/database/repositories/projects.db.js';
 export * from '@/modules/database/repositories/credentials.js';
 export * from '@/modules/database/repositories/github-tokens.js';

@@ -72,6 +72,9 @@ Use `npm test` and `npm run lint` for broader coverage when the change warrants
 it. Reproduce suspected pre-existing failures on unchanged `main` with the same
 runtime and isolated test setup. Record the exact failing names and baseline;
 do not silently add skip filters or describe a partial run as a green full suite.
+On a shared machine, use `--maxWorkers=2` to bound Vitest concurrency if the same
+filesystem tests exceed their timeout under load. Re-run the same selectors;
+do not silently skip them or increase global timeouts.
 
 ## 3. Start an isolated preview
 
@@ -224,6 +227,41 @@ not used as a title, and truly empty conversations retain the placeholder.
 Missing titles are repaired on selected list reads, not by indexing every
 transcript or rewriting native history. Regression coverage lives in
 `server/session-titles.test.js`.
+
+### Favorite conversation groups (no model request required)
+
+Use the isolated-database wrapper above with:
+
+```powershell
+node node_modules\vitest\vitest.mjs run server\favorites.test.js `
+    src\components\sidebar\view\subcomponents\__tests__\FavoriteGroups.test.tsx --maxWorkers=2
+```
+
+In the preview, create two groups from Favorites. Use the star beside a conversation
+in Recent, Projects, or conversation-search results to choose its group. A
+conversation can belong to only one group, including archived groups: remove it
+before adding it elsewhere. Adding a child does not add its ancestors. When both
+parent and child are members, their original fork relationship is displayed.
+
+Verify removing a parent keeps the child in the group as a root, without changing
+the source conversation or its fork metadata. Re-add the parent and confirm the
+nesting returns. Archive the group and expand Archive: the hierarchy must be
+Archive -> group -> conversations. Restore the group and verify membership and
+nesting survive. Reload the page and repeat the checks. Archived membership can
+still be removed; adding members requires restoring the group first.
+
+Groups are scoped to the authenticated user and stored in `favorite_groups`.
+Memberships live in `favorite_group_sessions`, with a database uniqueness
+constraint on `(user_id, session_id, provider)`. Group archive does not set the
+source session's `isArchived` flag. No transcript rewrite or full-history index
+is involved.
+
+Authenticated routes: `GET/POST /api/favorites`, `PATCH /api/favorites/:groupId`
+with `{ archived: boolean }`, `POST /api/favorites/:groupId/sessions` with
+`{ sessionId, provider }`, and
+`DELETE /api/favorites/:groupId/sessions/:sessionId?provider=...`.
+Invalid input returns 400, an inaccessible group or missing session returns 404,
+and conflicting membership or adding to an archived group returns 409.
 
 ### Copilot turn lifecycle (real model request)
 

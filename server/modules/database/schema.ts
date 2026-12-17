@@ -126,6 +126,26 @@ CREATE TABLE IF NOT EXISTS user_settings (
   PRIMARY KEY (user_id, key)
 );`;
 
+export const FAVORITE_GROUPS_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS favorite_groups (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 100),
+  archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0, 1)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_favorite_groups_user ON favorite_groups(user_id);
+CREATE TABLE IF NOT EXISTS favorite_group_sessions (
+  user_id INTEGER NOT NULL,
+  group_id TEXT NOT NULL,
+  session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  PRIMARY KEY(user_id, session_id, provider),
+  FOREIGN KEY(group_id, user_id) REFERENCES favorite_groups(id, user_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_favorite_group_sessions_group ON favorite_group_sessions(group_id);`;
+
 export const SESSION_SUMMARY_STATE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS session_summary_state (
   session_id          TEXT NOT NULL,
