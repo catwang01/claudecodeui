@@ -1,4 +1,22 @@
 {
+  "favorites": {
+    "title": "收藏",
+    "createGroup": "创建收藏组",
+    "groupName": "收藏组名称",
+    "archive": "归档",
+    "archiveGroup": "归档整个组",
+    "restoreGroup": "恢复收藏组",
+    "remove": "从组里移除",
+    "manage": "管理收藏",
+    "close": "关闭",
+    "belongsTo": "已属于「{{name}}」。请先移除，再选择其他组。",
+    "chooseGroup": "选择要加入的收藏组。",
+    "emptyGroup": "点击对话旁的星标，将对话添加到组里。",
+    "empty": "没有匹配的未归档组，可以先创建收藏组。",
+    "searchPlaceholder": "搜索收藏组和对话…",
+    "loading": "正在加载收藏…",
+    "retry": "重试"
+  },
   "projects": {
     "title": "项目",
     "newProject": "新建项目",

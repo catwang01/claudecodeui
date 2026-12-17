@@ -1,4 +1,22 @@
 {
+  "favorites": {
+    "title": "Favorites",
+    "createGroup": "Create group",
+    "groupName": "Group name",
+    "archive": "Archive",
+    "archiveGroup": "Archive group",
+    "restoreGroup": "Restore group",
+    "remove": "Remove from group",
+    "manage": "Manage favorite",
+    "close": "Close",
+    "belongsTo": "In {{name}}. Remove it first to choose another group.",
+    "chooseGroup": "Choose a group for this conversation.",
+    "emptyGroup": "Add conversations using the star beside a conversation.",
+    "empty": "No matching active groups. Create a group to get started.",
+    "searchPlaceholder": "Search favorite groups and conversations...",
+    "loading": "Loading favorites...",
+    "retry": "Retry"
+  },
   "projects": {
     "title": "Projects",
     "newProject": "New Project",

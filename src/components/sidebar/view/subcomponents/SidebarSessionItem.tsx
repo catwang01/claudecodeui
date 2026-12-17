@@ -9,6 +9,7 @@ import type { SessionWithProvider } from '../../types/types';
 import { createSessionViewModel } from '../../utils/utils';
 import SessionProviderLogo from '../../../llm-logo-provider/SessionProviderLogo';
 import { useAwaitingPermissions } from '../../../../contexts/AwaitingPermissionContext';
+import { FavoriteSessionButton } from './FavoriteGroups';
 
 /** Set by the server when a session was started by a scheduled task (claude only). */
 type ScheduledTaskOrigin = { taskId: string; taskTitle: string };
@@ -320,6 +321,7 @@ export default memo(function SidebarSessionItem(props: SidebarSessionItemProps) 
               </>
             ) : (
               <>
+                <FavoriteSessionButton session={session} t={t} />
                 <button
                   className="ml-1 hidden group-hover:flex items-center justify-center h-4 w-4 rounded text-muted-foreground/40 hover:text-muted-foreground transition-colors flex-shrink-0"
                   onClick={startRenaming}
@@ -471,6 +473,7 @@ export default memo(function SidebarSessionItem(props: SidebarSessionItemProps) 
               </div>
             </div>
 
+            <FavoriteSessionButton session={session} t={t} />
             <button
               className="ml-1 flex h-5 w-5 items-center justify-center rounded-md bg-sky-50 opacity-70 transition-transform active:scale-95 disabled:opacity-40 dark:bg-sky-900/20"
               onClick={(event) => {
@@ -578,6 +581,7 @@ export default memo(function SidebarSessionItem(props: SidebarSessionItemProps) 
               </>
             ) : (
               <>
+                <FavoriteSessionButton session={session} t={t} />
                 <button
                   className="flex h-6 w-6 items-center justify-center rounded bg-gray-50 hover:bg-gray-100 dark:bg-gray-900/20 dark:hover:bg-gray-900/40"
                   onClick={(event) => {

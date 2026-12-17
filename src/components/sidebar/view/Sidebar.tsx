@@ -301,7 +301,7 @@ function Sidebar({
             onSearchFilterChange={setSearchFilter}
             onClearSearchFilter={() => setSearchFilter('')}
             searchMode={searchMode}
-            onSearchModeChange={(mode: 'projects' | 'conversations' | 'recent') => {
+            onSearchModeChange={(mode: 'projects' | 'conversations' | 'recent' | 'favorites') => {
               setSearchMode(mode);
               if (mode === 'projects') clearConversationResults();
             }}

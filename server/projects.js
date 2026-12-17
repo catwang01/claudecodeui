@@ -1298,6 +1298,30 @@ function paginateRecentSessionRows(rows, limit, offset = 0) {
   };
 }
 
+export async function getFavoriteSessions(rows) {
+  await refreshMissingSessionTitles(rows);
+  const result = [];
+  for (const provider of new Set(rows.map(row => row.provider))) {
+    const providerRows = rows.filter(row => row.provider === provider);
+    const cachedById = new Map(buildSessionsFromCache(providerRows).map(session => [session.id, session]));
+    const sessions = providerRows.map(row => ({
+      ...(cachedById.get(row.session_id) || {
+        id: row.session_id,
+        summary: row.custom_name || row.generated_summary || 'New Session',
+        lastActivity: row.updated_at,
+      }),
+      __provider: provider,
+      projectPath: row.project_path || '',
+      __projectName: row.claude_dir_name || (row.project_path || '').replace(/[^a-zA-Z0-9]/g, '-'),
+    }));
+    applyCustomSessionNames(sessions, provider);
+    applyReadState(sessions, provider);
+    applyForkParentBatched(sessions, provider);
+    result.push(...sessions);
+  }
+  return result;
+}
+
 async function getRecentSessions(limit = 50, offset = 0) {
   const excludedByProvider = new Map();
   const allRows = sessionsDb.getAllSessions().filter(row => {

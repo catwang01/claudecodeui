@@ -36,14 +36,14 @@ type ConversationMatch = {
   snippet: string;
   highlights: SnippetHighlight[];
   timestamp: string | null;
-  provider?: string;
+  provider?: SessionProvider;
   messageUuid?: string | null;
 };
 
 type ConversationSession = {
   sessionId: string;
   sessionSummary: string;
-  provider?: string;
+  provider?: SessionProvider;
   matches: ConversationMatch[];
 };
 
@@ -130,7 +130,7 @@ export function useSidebarController({
   const [isDeletingSession, setIsDeletingSession] = useState(false);
   const [showVersionModal, setShowVersionModal] = useState(false);
   const [starredProjects, setStarredProjects] = useState<Set<string>>(() => loadStarredProjects());
-  const [searchMode, setSearchMode] = useState<'projects' | 'conversations' | 'recent'>('projects');
+  const [searchMode, setSearchMode] = useState<'projects' | 'conversations' | 'recent' | 'favorites'>('projects');
   const [conversationResults, setConversationResults] = useState<ConversationSearchResults | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [searchProgress, setSearchProgress] = useState<SearchProgress | null>(null);
