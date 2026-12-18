@@ -119,6 +119,44 @@ function sessionItemPropsAreEqual(prev: SidebarSessionItemProps, next: SidebarSe
   return true;
 }
 
+function SessionStatusIndicator({
+  isProcessing,
+  isActive,
+  isRead,
+}: {
+  isProcessing: boolean;
+  isActive: boolean;
+  isRead: boolean;
+}) {
+  if (isProcessing) {
+    return (
+      <div
+        role="status"
+        aria-label="Session is running"
+        data-testid="session-processing-indicator"
+        className="pointer-events-none absolute left-0.5 top-1/2 z-10 flex h-3 w-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center"
+      >
+        <span className="live-status-anim session-radar-wave absolute inline-flex h-full w-full rounded-full border-[1.5px] border-amber-500 bg-amber-400/30 dark:border-amber-300 dark:bg-amber-300/25" />
+        <span className="live-status-anim session-radar-wave-delayed absolute inline-flex h-full w-full rounded-full border border-amber-400/80 dark:border-amber-300/75" />
+        <span className="live-status-anim session-core-breathe relative inline-flex h-2.5 w-2.5 rounded-full bg-amber-500 dark:bg-amber-400" />
+      </div>
+    );
+  }
+
+  if (isActive) {
+    return (
+      <div
+        data-testid="session-active-indicator"
+        className="pointer-events-none absolute left-0 top-1/2 z-10 -translate-x-1/2 -translate-y-1/2"
+      >
+        <div className={`h-2 w-2 rounded-full ${isRead ? 'bg-green-500' : 'bg-blue-500'}`} />
+      </div>
+    );
+  }
+
+  return null;
+}
+
 export default memo(function SidebarSessionItem(props: SidebarSessionItemProps) {
   const { project, session, currentTime, isProcessing = false, processingStartTime, t } = props;
   const sessionView = createSessionViewModel(session, currentTime, t, isProcessing, processingStartTime);
@@ -184,16 +222,11 @@ export default memo(function SidebarSessionItem(props: SidebarSessionItemProps) 
             {isCollapsed ? <ChevronRight className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
           </button>
         )}
-        {sessionView.isProcessing && (
-          <div className="absolute left-0 top-1/2 -translate-x-1 -translate-y-1/2">
-            <div className="h-2 w-2 animate-spin rounded-full border border-yellow-400 border-t-transparent" />
-          </div>
-        )}
-        {!sessionView.isProcessing && sessionView.isActive && (
-          <div className="absolute left-0 top-1/2 -translate-x-1 -translate-y-1/2">
-            <div className={`h-2 w-2 rounded-full ${isRead ? 'bg-green-500' : 'bg-blue-500'}`} />
-          </div>
-        )}
+        <SessionStatusIndicator
+          isProcessing={sessionView.isProcessing}
+          isActive={sessionView.isActive}
+          isRead={isRead}
+        />
         <div
           className={cn(
             'w-full rounded-md pr-2 py-2 text-left transition-colors hover:bg-accent/50 cursor-pointer',
@@ -388,16 +421,11 @@ export default memo(function SidebarSessionItem(props: SidebarSessionItemProps) 
           {isCollapsed ? <ChevronRight className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
         </button>
       )}
-      {sessionView.isProcessing && (
-        <div className="absolute left-0 top-1/2 -translate-x-1 -translate-y-1/2 transform">
-          <div className="h-2 w-2 animate-spin rounded-full border border-yellow-400 border-t-transparent" />
-        </div>
-      )}
-      {!sessionView.isProcessing && sessionView.isActive && (
-        <div className="absolute left-0 top-1/2 -translate-x-1 -translate-y-1/2 transform">
-          <div className={`h-2 w-2 rounded-full ${isRead ? 'bg-green-500' : 'bg-blue-500'}`} />
-        </div>
-      )}
+      <SessionStatusIndicator
+        isProcessing={sessionView.isProcessing}
+        isActive={sessionView.isActive}
+        isRead={isRead}
+      />
 
       <div className="md:hidden">
         <div
@@ -405,7 +433,7 @@ export default memo(function SidebarSessionItem(props: SidebarSessionItemProps) 
             'p-2 mx-3 my-0.5 rounded-md bg-card border active:scale-[0.98] transition-all duration-150 relative',
             isSelected ? 'bg-primary/5 border-primary/20' : '',
             !isSelected && sessionView.isProcessing
-              ? 'border-yellow-400/30 bg-yellow-50/5 dark:bg-yellow-900/5'
+              ? 'border-amber-500/40 bg-amber-500/5'
               : !isSelected && sessionView.isActive
                 ? 'border-blue-500/30 bg-blue-50/5 dark:bg-blue-900/5'
                 : 'border-border/30',
