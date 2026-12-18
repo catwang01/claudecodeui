@@ -59,14 +59,16 @@ export default function MainContentTitle({
 
   useEffect(() => {
     setOptimisticTitle(null);
+    setIsEditing(false);
   }, [selectedSession?.id]);
 
   const pluginDisplayName = activeTab.startsWith('plugin:')
     ? plugins.find((p) => p.name === activeTab.replace('plugin:', ''))?.displayName
     : undefined;
 
-  const showSessionIcon = activeTab === 'chat' && Boolean(selectedSession);
-  const showChatNewSession = activeTab === 'chat' && !selectedSession;
+  const isSessionTab = activeTab === 'chat' || activeTab === 'shell';
+  const showSessionIcon = isSessionTab && Boolean(selectedSession);
+  const showNewSession = isSessionTab && !selectedSession;
 
   const startEditing = () => {
     if (!selectedSession) return;
@@ -97,7 +99,7 @@ export default function MainContentTitle({
       )}
 
       <div className="min-w-0 flex-1">
-        {activeTab === 'chat' && selectedSession ? (
+        {isSessionTab && selectedSession ? (
           <div className="flex min-w-0 flex-col gap-1">
             {isEditing ? (
               <div className="flex items-center gap-1">
@@ -153,7 +155,7 @@ export default function MainContentTitle({
               <BranchBadge branch={currentBranch} />
             </div>
           </div>
-        ) : showChatNewSession ? (
+        ) : showNewSession ? (
           <div className="flex min-w-0 flex-col gap-1">
             <h2 className="text-sm font-semibold leading-tight text-foreground">{t('mainContent.newSession')}</h2>
             <div className="flex min-w-0 items-center text-sm leading-tight text-muted-foreground">
