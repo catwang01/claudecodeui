@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Archive, ArchiveRestore, ChevronDown, ChevronRight, GitFork, Plus, Star, X } from 'lucide-react';
+import { Archive, ArchiveRestore, Check, ChevronDown, ChevronRight, ChevronsDown, ChevronsUp, GitFork, GripVertical, MoveUp, Pencil, Plus, Star, Trash2, X } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import type { ProjectSession } from '../../../../types/app';
 import type { SessionWithProvider } from '../../types/types';
@@ -212,6 +212,9 @@ export function FavoriteGroupsView({
   const favorites = useContext(FavoritesContext)!;
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editedName, setEditedName] = useState('');
+  const draggedId = useRef<string | null>(null);
   const { refresh } = favorites;
   useEffect(() => { void refresh(); }, [refresh]);
   const query = filter.trim().toLocaleLowerCase();
@@ -220,7 +223,19 @@ export function FavoriteGroupsView({
   const groups = favorites.groups.filter(group =>
     group.name.toLocaleLowerCase().includes(query) || group.sessions.some(matches));
   const archived = groups.filter(group => group.archived);
+  const reorder = (group: FavoriteGroup, destination: number) => {
+    const peers = favorites.groups.filter(item => item.archived === group.archived);
+    const ids = peers.map(item => item.id);
+    const current = ids.indexOf(group.id);
+    if (query || favorites.busy || current < 0 || current === destination) return;
+    ids.splice(current, 1);
+    ids.splice(destination, 0, group.id);
+    void favorites.mutate('/order', 'PUT', { archived: group.archived, groupIds: ids });
+  };
   const renderGroup = (group: FavoriteGroup) => {
+    const peers = favorites.groups.filter(item => item.archived === group.archived);
+    const index = peers.findIndex(item => item.id === group.id);
+    const canSort = !query && !favorites.busy;
     const sessions = !query || group.name.toLocaleLowerCase().includes(query)
       ? group.sessions : group.sessions.filter(matches);
     const tree = buildForkTree(sessions.map(session => ({
@@ -231,8 +246,53 @@ export function FavoriteGroupsView({
     })));
     const expanded = !collapsed.has(group.id);
     return (
-      <section key={group.id} data-testid={`favorite-group-${group.id}`} className="rounded-md border border-border/60">
+      <section key={group.id} data-testid={`favorite-group-${group.id}`} className="rounded-md border border-border/60"
+        onDragOver={event => {
+          if (canSort && peers.some(item => item.id === draggedId.current)) event.preventDefault();
+        }}
+        onDrop={event => {
+          const source = peers.find(item => item.id === draggedId.current);
+          if (!canSort || !source) return;
+          event.preventDefault();
+          const header = event.currentTarget.firstElementChild?.getBoundingClientRect();
+          if (!header) return;
+          const before = event.clientY < header.top + header.height / 2;
+          const sourceIndex = peers.indexOf(source);
+          const destination = index + (before ? 0 : 1) - (sourceIndex < index + (before ? 0 : 1) ? 1 : 0);
+          reorder(source, destination);
+          draggedId.current = null;
+        }}
+      >
         <div className="flex items-center gap-1 p-1">
+          <button type="button" draggable={canSort} disabled={!canSort}
+            aria-label={t('favorites.dragGroup')} title={t('favorites.dragGroup')}
+            className="cursor-grab text-muted-foreground disabled:cursor-default disabled:opacity-50"
+            onDragStart={event => {
+              draggedId.current = group.id;
+              event.dataTransfer.effectAllowed = 'move';
+              event.dataTransfer.setData('text/plain', group.id);
+            }}
+            onDragEnd={() => { draggedId.current = null; }}
+          ><GripVertical className="h-3.5 w-3.5" /></button>
+          {editingId === group.id ? (
+            <form className="flex min-w-0 flex-1 items-center gap-1" onSubmit={async event => {
+              event.preventDefault();
+              if (await favorites.mutate(`/${group.id}`, 'PATCH', { name: editedName.trim() })) setEditingId(null);
+            }}>
+              <input
+                autoFocus aria-label={t('favorites.groupName')} maxLength={100}
+                value={editedName} onChange={event => setEditedName(event.target.value)}
+                onKeyDown={event => { if (event.key === 'Escape') setEditingId(null); }}
+                className="min-w-0 flex-1 rounded border border-border bg-background px-2 py-1 text-xs"
+              />
+              <button type="submit" disabled={favorites.busy || !editedName.trim()}
+                aria-label={t('favorites.saveGroupName')} title={t('favorites.saveGroupName')}
+                className="rounded p-1 hover:bg-accent disabled:opacity-50"><Check className="h-3.5 w-3.5" /></button>
+              <button type="button" disabled={favorites.busy} onClick={() => setEditingId(null)}
+                aria-label={t('favorites.cancelRename')} title={t('favorites.cancelRename')}
+                className="rounded p-1 hover:bg-accent disabled:opacity-50"><X className="h-3.5 w-3.5" /></button>
+            </form>
+          ) : (
           <button type="button" aria-expanded={expanded} className="flex min-w-0 flex-1 items-center gap-1 p-1 text-left text-xs font-medium"
             onClick={() => setCollapsed(previous => {
               const next = new Set(previous);
@@ -243,6 +303,24 @@ export function FavoriteGroupsView({
             {expanded ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
             <span className="truncate">{group.name}</span><span className="text-muted-foreground">({group.sessions.length})</span>
           </button>
+          )}
+          {editingId !== group.id && <button type="button" disabled={favorites.busy}
+            aria-label={t('favorites.renameGroup')} title={t('favorites.renameGroup')}
+            className="rounded p-1 text-muted-foreground hover:bg-accent disabled:opacity-50"
+            onClick={() => { setEditingId(group.id); setEditedName(group.name); }}
+          ><Pencil className="h-3.5 w-3.5" /></button>}
+          <button type="button" disabled={!canSort || index === 0}
+            aria-label={t('favorites.moveUp')} title={t('favorites.moveUp')}
+            className="rounded p-1 text-muted-foreground hover:bg-accent disabled:opacity-50"
+            onClick={() => reorder(group, index - 1)}><MoveUp className="h-3.5 w-3.5" /></button>
+          <button type="button" disabled={!canSort || index === 0}
+            aria-label={t('favorites.moveFirst')} title={t('favorites.moveFirst')}
+            className="rounded p-1 text-muted-foreground hover:bg-accent disabled:opacity-50"
+            onClick={() => reorder(group, 0)}><ChevronsUp className="h-3.5 w-3.5" /></button>
+          <button type="button" disabled={!canSort || index === peers.length - 1}
+            aria-label={t('favorites.moveLast')} title={t('favorites.moveLast')}
+            className="rounded p-1 text-muted-foreground hover:bg-accent disabled:opacity-50"
+            onClick={() => reorder(group, peers.length - 1)}><ChevronsDown className="h-3.5 w-3.5" /></button>
           <button
             type="button" disabled={favorites.busy}
             aria-label={t(group.archived ? 'favorites.restoreGroup' : 'favorites.archiveGroup')}
@@ -250,6 +328,15 @@ export function FavoriteGroupsView({
             className="rounded p-1 text-muted-foreground hover:bg-accent disabled:opacity-50"
             onClick={() => { void favorites.mutate(`/${group.id}`, 'PATCH', { archived: !group.archived }); }}
           >{group.archived ? <ArchiveRestore className="h-3.5 w-3.5" /> : <Archive className="h-3.5 w-3.5" />}</button>
+          <button type="button" disabled={favorites.busy}
+            aria-label={t('favorites.deleteGroup')} title={t('favorites.deleteGroup')}
+            className="rounded p-1 text-muted-foreground hover:bg-accent disabled:opacity-50"
+            onClick={() => {
+              if (window.confirm(t('favorites.confirmDeleteGroup', { name: group.name }))) {
+                void favorites.mutate(`/${group.id}`, 'DELETE');
+              }
+            }}
+          ><Trash2 className="h-3.5 w-3.5" /></button>
         </div>
         {expanded && <div className="space-y-0.5 px-1 pb-1">
           {tree.map(({ session: node, depth }) => {

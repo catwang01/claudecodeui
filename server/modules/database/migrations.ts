@@ -108,6 +108,10 @@ export function runMigrations(): void {
   db.exec(SESSION_NAMES_SCHEMA_SQL);
   db.exec(SESSION_READ_STATE_SCHEMA_SQL);
   db.exec(FAVORITE_GROUPS_SCHEMA_SQL);
+  const favoriteColumns = db.prepare('PRAGMA table_info(favorite_groups)').all() as { name: string }[];
+  if (!favoriteColumns.some(column => column.name === 'position')) {
+    db.exec('ALTER TABLE favorite_groups ADD COLUMN position INTEGER NOT NULL DEFAULT 0');
+  }
   db.exec(SCHEDULED_TASKS_TABLE_SCHEMA_SQL);
   db.exec(SCHEDULED_TASK_RUNS_TABLE_SCHEMA_SQL);
   // Presets (docs section 10.2), in foreign-key order.

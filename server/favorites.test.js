@@ -100,6 +100,53 @@ test('groups and mutations are scoped to the authenticated user', () => {
     .toThrow(expect.objectContaining({ status: 404 }));
   expect(() => favoritesDb.removeSession(2, group.id, 'child', 'copilot'))
     .toThrow(expect.objectContaining({ status: 404 }));
+  expect(() => favoritesDb.renameGroup(2, group.id, 'Stolen'))
+    .toThrow(expect.objectContaining({ status: 404 }));
+  expect(() => favoritesDb.deleteGroup(2, group.id))
+    .toThrow(expect.objectContaining({ status: 404 }));
+});
+
+test('renames and deletes archived groups without deleting conversations', () => {
+  const group = favoritesDb.createGroup(1, 'Old name');
+  favoritesDb.addSession(1, group.id, 'parent', 'copilot');
+  favoritesDb.setArchived(1, group.id, true);
+  expect(() => favoritesDb.renameGroup(1, group.id, ' ')).toThrow(expect.objectContaining({ status: 400 }));
+  expect(() => favoritesDb.renameGroup(1, group.id, 'x'.repeat(101))).toThrow(expect.objectContaining({ status: 400 }));
+  favoritesDb.renameGroup(1, group.id, '  New name  ');
+  expect(favoritesDb.getGroups(1)[0]).toMatchObject({
+    name: 'New name', archived: true, sessions: [{ session_id: 'parent' }],
+  });
+  favoritesDb.deleteGroup(1, group.id);
+  expect(favoritesDb.getGroups(1)).toEqual([]);
+  expect(db.prepare('SELECT * FROM favorite_group_sessions WHERE group_id = ?').get(group.id)).toBeUndefined();
+  expect(db.prepare("SELECT custom_name FROM sessions WHERE session_id='parent'").get().custom_name)
+    .toBe('Parent conversation');
+  const replacement = favoritesDb.createGroup(1, 'Replacement');
+  favoritesDb.addSession(1, replacement.id, 'parent', 'copilot');
+  expect(favoritesDb.getGroups(1)[0].sessions).toHaveLength(1);
+});
+
+test('persists independent active and archived ordering across new groups and archive changes', () => {
+  const first = favoritesDb.createGroup(1, 'First');
+  const second = favoritesDb.createGroup(1, 'Second');
+  const third = favoritesDb.createGroup(1, 'Third');
+  favoritesDb.reorderGroups(1, false, [third.id, first.id, second.id]);
+  expect(favoritesDb.getGroups(1).map(group => group.id)).toEqual([third.id, first.id, second.id]);
+  const fourth = favoritesDb.createGroup(1, 'Fourth');
+  expect(favoritesDb.getGroups(1).map(group => group.id)).toEqual([third.id, first.id, second.id, fourth.id]);
+  favoritesDb.setArchived(1, first.id, true);
+  favoritesDb.setArchived(1, third.id, true);
+  favoritesDb.reorderGroups(1, true, [third.id, first.id]);
+  expect(favoritesDb.getGroups(1).map(group => group.id)).toEqual([second.id, fourth.id, third.id, first.id]);
+  favoritesDb.setArchived(1, third.id, false);
+  expect(favoritesDb.getGroups(1).map(group => group.id)).toEqual([second.id, fourth.id, third.id, first.id]);
+  expect(() => favoritesDb.reorderGroups(2, false, [second.id]))
+    .toThrow(expect.objectContaining({ status: 409 }));
+  expect(() => favoritesDb.reorderGroups(1, false, [second.id, second.id]))
+    .toThrow(expect.objectContaining({ status: 400 }));
+  expect(() => favoritesDb.reorderGroups(1, false, [second.id]))
+    .toThrow(expect.objectContaining({ status: 409 }));
+  expect(favoritesDb.getGroups(1).map(group => group.id)).toEqual([second.id, fourth.id, third.id, first.id]);
 });
 
 test('rejects invalid names, nonexistent conversations and mismatched providers', () => {
@@ -186,11 +233,21 @@ test('authenticated API creates groups, validates membership and archives withou
     expect((await request(`/${id}/sessions`, 'POST', { sessionId: 'parent', provider: 'unknown' })).status).toBe(400);
     expect((await request(`/${id}`, 'PATCH', { archived: 'false' })).status).toBe(400);
     expect((await request(`/${id}`, 'PATCH', { archived: true })).status).toBe(204);
+    expect((await request(`/${id}`, 'PATCH', { name: '' })).status).toBe(400);
+    expect((await request(`/${id}`, 'PATCH', { name: 'Renamed', archived: false })).status).toBe(400);
+    expect((await request(`/${id}`, 'PATCH', { name: '  Renamed  ' })).status).toBe(204);
+    expect((await request('/order', 'PUT', { archived: false, groupIds: [id] })).status).toBe(409);
+    expect((await request('/order', 'PUT', { archived: true, groupIds: [id] })).status).toBe(204);
+    expect((await request('/order', 'PUT', { archived: true, groupIds: ['other'] })).status).toBe(409);
     const payload = await (await request('')).json();
     expect(payload.groups).toMatchObject([
-      { id, archived: true, sessions: [{ id: 'parent', summary: 'Parent conversation', __provider: 'copilot' }] },
+      { id, name: 'Renamed', archived: true, sessions: [{ id: 'parent', summary: 'Parent conversation', __provider: 'copilot' }] },
     ]);
-    expect((await request(`/${id}/sessions/parent?provider=copilot`, 'DELETE')).status).toBe(204);
+    const otherToken = generateToken({ id: 2, username: 'second' });
+    expect((await fetch(`${origin}/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${otherToken}` } })).status).toBe(404);
+    expect((await request(`/${id}`, 'DELETE')).status).toBe(204);
+    expect((await request(`/${id}`, 'DELETE')).status).toBe(404);
+    expect((await (await request('')).json()).groups).toEqual([]);
     expect(db.prepare("SELECT isArchived FROM sessions WHERE session_id='parent'").get().isArchived).toBe(0);
   } finally {
     await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

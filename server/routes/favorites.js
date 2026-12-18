@@ -34,8 +34,24 @@ router.post('/', handle((req, res) => {
   res.status(201).json(favoritesDb.createGroup(req.user.id, req.body?.name));
 }));
 
+router.put('/order', handle((req, res) => {
+  favoritesDb.reorderGroups(req.user.id, req.body?.archived, req.body?.groupIds);
+  res.sendStatus(204);
+}));
+
 router.patch('/:groupId', handle((req, res) => {
-  favoritesDb.setArchived(req.user.id, req.params.groupId, req.body?.archived);
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      Object.keys(body).length !== 1 || !('name' in body || 'archived' in body)) {
+    throw new FavoriteError(400, 'Provide either name or archived');
+  }
+  if ('name' in body) favoritesDb.renameGroup(req.user.id, req.params.groupId, body.name);
+  else favoritesDb.setArchived(req.user.id, req.params.groupId, body.archived);
+  res.sendStatus(204);
+}));
+
+router.delete('/:groupId', handle((req, res) => {
+  favoritesDb.deleteGroup(req.user.id, req.params.groupId);
   res.sendStatus(204);
 }));
 
