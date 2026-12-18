@@ -12,6 +12,7 @@ import { PermissionToastContainer } from '../common/PermissionToastContainer';
 import { useQuickSearch } from '../../hooks/useQuickSearch';
 import QuickSearchOverlay from '../quick-search/QuickSearchOverlay';
 import { useBootstrapSettings } from '../../hooks/useBootstrapSettings';
+import { useUiPreferences } from '../../hooks/useUiPreferences';
 import type { Project } from '../../types/app';
 
 export default function AppContent() {
@@ -20,6 +21,12 @@ export default function AppContent() {
   const { sessionId } = useParams<{ sessionId?: string }>();
   const { t } = useTranslation('common');
   const { isMobile } = useDeviceSettings({ trackPWA: false });
+  const { preferences, setPreference } = useUiPreferences();
+  const { sidebarVisible } = preferences;
+  const handleSidebarVisibleChange = useCallback(
+    (visible: boolean) => setPreference('sidebarVisible', visible),
+    [setPreference],
+  );
   const { ws, sendMessage, latestMessage, isConnected } = useWebSocket();
   const wasConnectedRef = useRef(false);
   const { isOpen: isSearchOpen, close: closeSearch } = useQuickSearch();
@@ -196,10 +203,23 @@ export default function AppContent() {
     <div className="fixed inset-0 flex bg-background">
       {!isMobile ? (
         <>
-          <div className="h-full flex-shrink-0" style={{ width: sidebarWidth }}>
-            <Sidebar {...sidebarSharedProps} onProjectSelect={handleProjectSelectWithScroll} processingSessions={processingSessions} processingSessionStartTimes={processingSessionStartTimes} scrollToProjectToken={scrollToProjectToken} scrollToProjectName={scrollToProjectName} />
+          <div
+            data-testid="desktop-sidebar-container"
+            className={`h-full flex-shrink-0${sidebarVisible ? '' : ' border-r border-border/50'}`}
+            style={sidebarVisible ? { width: sidebarWidth } : undefined}
+          >
+            <Sidebar
+              {...sidebarSharedProps}
+              sidebarVisible={sidebarVisible}
+              onSidebarVisibleChange={handleSidebarVisibleChange}
+              onProjectSelect={handleProjectSelectWithScroll}
+              processingSessions={processingSessions}
+              processingSessionStartTimes={processingSessionStartTimes}
+              scrollToProjectToken={scrollToProjectToken}
+              scrollToProjectName={scrollToProjectName}
+            />
           </div>
-          <ResizeHandle onResize={handleSidebarResize} />
+          {sidebarVisible && <ResizeHandle onResize={handleSidebarResize} />}
         </>
       ) : (
         <div

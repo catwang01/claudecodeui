@@ -41,19 +41,27 @@ function Sidebar({
   processingSessionStartTimes,
   scrollToProjectToken = 0,
   scrollToProjectName = null,
+  sidebarVisible: sidebarVisibleProp,
+  onSidebarVisibleChange,
 }: SidebarProps) {
   const { t } = useTranslation(['sidebar', 'common']);
   const { isPWA } = useDeviceSettings({ trackMobile: false });
   const { preferences, setPreference } = useUiPreferences();
-  const { sidebarVisible } = preferences;
+  const sidebarVisible = sidebarVisibleProp ?? preferences.sidebarVisible;
   const { setCurrentProject, mcpServerStatus } = useTaskMaster() as TaskMasterSidebarContext;
   const { tasksEnabled } = useTasksSettings();
   const { sendMessage } = useWebSocket();
   const [readSessionIds, setReadSessionIds] = useState<Set<string>>(new Set());
 
   const setSidebarVisible = useCallback(
-    (visible: boolean) => setPreference('sidebarVisible', visible),
-    [setPreference],
+    (visible: boolean) => {
+      if (onSidebarVisibleChange) {
+        onSidebarVisibleChange(visible);
+        return;
+      }
+      setPreference('sidebarVisible', visible);
+    },
+    [onSidebarVisibleChange, setPreference],
   );
 
   const {
