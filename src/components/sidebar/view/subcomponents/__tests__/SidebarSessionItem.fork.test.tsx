@@ -183,3 +183,71 @@ test('memo comparator forwards isForking so the spinner reaches the row', () => 
   expect(controls[1]).toBeDisabled();
   expect(controls[0].querySelector('svg.animate-spin')).not.toBeNull();
 });
+
+function ProcessingHarness({ variant = 'default' }: { variant?: 'default' | 'recents' }) {
+  const [isProcessing, setIsProcessing] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => setIsProcessing((v) => !v)}>
+        toggle-processing
+      </button>
+      {variant === 'recents' ? (
+        <SidebarSessionItem
+          variant="recents"
+          project={project}
+          session={session}
+          currentTime={new Date()}
+          projectColorDot="#3b82f6"
+          projectDisplayName="Demo Project"
+          isProcessing={isProcessing}
+          onSessionSelect={stableCallbacks.onSessionSelect}
+          onHideSession={vi.fn()}
+          onDeleteSession={stableCallbacks.onDeleteSession}
+          onProjectNavigate={vi.fn()}
+          onRenameSession={stableCallbacks.onSaveEditingSession}
+          onForkSession={stableCallbacks.onForkSession}
+          t={t}
+        />
+      ) : (
+        <SidebarSessionItem
+          variant="default"
+          project={project}
+          session={session}
+          selectedSession={session}
+          currentTime={new Date()}
+          editingSession={null}
+          editingSessionName=""
+          isProcessing={isProcessing}
+          t={t}
+          {...stableCallbacks}
+        />
+      )}
+    </>
+  );
+}
+
+test.each(['default', 'recents'] as const)(
+  'renders radar ping breathing indicator in %s variant when isProcessing toggles',
+  (variant) => {
+    render(
+      <AwaitingPermissionProvider>
+        <ProcessingHarness variant={variant} />
+      </AwaitingPermissionProvider>,
+    );
+
+    expect(screen.queryByTestId('session-processing-indicator')).toBeNull();
+    expect(screen.getByTestId('session-active-indicator')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('toggle-processing'));
+
+    const indicator = screen.getByTestId('session-processing-indicator');
+    expect(indicator).toHaveClass('z-10');
+    expect(indicator.querySelector('.session-radar-wave.live-status-anim')).not.toBeNull();
+    expect(indicator.querySelector('.session-core-breathe.live-status-anim')).not.toBeNull();
+    expect(screen.queryByTestId('session-active-indicator')).toBeNull();
+
+    fireEvent.click(screen.getByText('toggle-processing'));
+    expect(screen.queryByTestId('session-processing-indicator')).toBeNull();
+    expect(screen.getByTestId('session-active-indicator')).toBeInTheDocument();
+  },
+);

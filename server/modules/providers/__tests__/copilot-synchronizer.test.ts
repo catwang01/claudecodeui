@@ -202,6 +202,77 @@ describe('copilotSessionSynchronizer', () => {
     );
   });
 
+  it('does not import an unpersisted native session from metadata alone', async () => {
+    const session = {
+      id: 'unpersisted-session',
+      cwd: 'C:\\repo',
+      summary: 'Pending conversation',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-02T00:00:00.000Z',
+    };
+    mocks.get.mockReturnValue(session);
+    mocks.all.mockReturnValue([session]);
+    mocks.access.mockImplementation(async (file: string) => {
+      if (path.basename(file) === 'events.jsonl') {
+        throw Object.assign(new Error('Missing transcript'), { code: 'ENOENT' });
+      }
+    });
+
+    expect(await copilotSessionSynchronizer.synchronizeFile(
+      path.join(os.homedir(), '.copilot', 'session-state', session.id, 'session.db')
+    )).toBeNull();
+    expect(await copilotSessionSynchronizer.synchronize(null)).toBe(0);
+    expect(sessionsDb.createSession).not.toHaveBeenCalled();
+  });
+
+  it('retains the fork snapshot until native events are persisted', async () => {
+    const nativeId = 'pending-native-fork';
+    const snapshotPath = path.join(os.homedir(), '.cloudcli', 'copilot-forks', 'fork.jsonl');
+    mocks.get.mockReturnValue({
+      id: nativeId,
+      cwd: 'C:\\repo',
+      summary: 'Forked conversation',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-02T00:00:00.000Z',
+    });
+    vi.mocked(sessionsDb.getSessionByProviderSessionId).mockReturnValue({
+      session_id: 'fork',
+      provider: 'copilot',
+      provider_session_id: nativeId,
+      project_path: 'C:\\repo',
+      jsonl_path: snapshotPath,
+      custom_name: null,
+      generated_summary: null,
+      isArchived: 0,
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-02T00:00:00.000Z',
+    });
+    mocks.access.mockImplementation(async (file: string) => {
+      if (path.basename(file) === 'events.jsonl') {
+        throw Object.assign(new Error('Missing transcript'), { code: 'ENOENT' });
+      }
+    });
+
+    expect(await copilotSessionSynchronizer.synchronizeFile(
+      path.join(os.homedir(), '.copilot', 'session-state', nativeId, 'session.db')
+    )).toBe('fork');
+    expect(sessionsDb.createSession).toHaveBeenLastCalledWith(
+      'fork', 'copilot', 'C:\\repo', 'Forked conversation',
+      '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z',
+      snapshotPath, nativeId
+    );
+
+    mocks.access.mockResolvedValue(undefined);
+    await copilotSessionSynchronizer.synchronizeFile(
+      path.join(os.homedir(), '.copilot', 'session-state', nativeId, 'events.jsonl')
+    );
+    expect(sessionsDb.createSession).toHaveBeenLastCalledWith(
+      'fork', 'copilot', 'C:\\repo', undefined,
+      '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z',
+      path.join(os.homedir(), '.copilot', 'session-state', nativeId, 'events.jsonl'), nativeId
+    );
+  });
+
   it('polls only the completed Copilot session until its delayed summary is available', async () => {
     vi.useFakeTimers();
     mocks.get

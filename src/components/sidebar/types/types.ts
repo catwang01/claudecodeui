@@ -47,6 +47,8 @@ export type SidebarProps = {
   processingSessionStartTimes?: ReadonlyMap<string, number>;
   scrollToProjectToken?: number;
   scrollToProjectName?: string | null;
+  sidebarVisible?: boolean;
+  onSidebarVisibleChange?: (visible: boolean) => void;
 };
 
 export type SessionViewModel = {

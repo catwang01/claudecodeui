@@ -94,6 +94,7 @@ import { projectsDb } from './modules/database/index.js';
 import { clearFetchHistoryCache } from './providers/claude/adapter.js';
 import { queryClaudeSDK, abortClaudeSDKSession, isClaudeSDKSessionActive, getClaudeSDKSessionStartTime, getActiveClaudeSDKSessions, resolveToolApproval, getPendingApprovalsForSession, reconnectSessionWriter } from './claude-sdk.js';
 let queryCopilotSDK, abortCopilotSession, isCopilotSessionActive, getCopilotSessionStartTime, getActiveCopilotSessions, listCopilotModels, resolveCopilotSessionId;
+let clearCopilotSessionCache;
 try {
   const copilotModule = await import('./copilot-sdk.js');
   queryCopilotSDK = copilotModule.queryCopilotSDK;
@@ -103,6 +104,7 @@ try {
   getActiveCopilotSessions = copilotModule.getActiveCopilotSessions;
   listCopilotModels = copilotModule.listCopilotModels;
   resolveCopilotSessionId = copilotModule.resolveCopilotSessionId;
+  clearCopilotSessionCache = copilotModule.clearCopilotSessionCache;
 } catch (e) {
   console.warn('[copilot-sdk] @github/copilot-sdk not available, Copilot features disabled:', e.message);
   queryCopilotSDK = async () => { throw new Error('Copilot SDK not available'); };
@@ -127,6 +129,7 @@ import mcpUtilsRoutes from './routes/mcp-utils.js';
 import commandsRoutes from './routes/commands.js';
 import providersRoutes from './routes/providers.js';
 import settingsRoutes from './routes/settings.js';
+import favoritesRoutes from './routes/favorites.js';
 import agentRoutes from './routes/agent.js';
 import projectsRoutes, { WORKSPACES_ROOT, validateWorkspacePath } from './routes/projects.js';
 import cliAuthRoutes from './routes/cli-auth.js';
@@ -151,7 +154,7 @@ import { validateApiKey, authenticateToken, authenticateWebSocket } from './midd
 import { IS_PLATFORM } from './constants/config.js';
 import { getConnectableHost } from '../shared/networkHosts.js';
 
-const VALID_PROVIDERS = ['claude', 'codex', 'cursor', 'gemini'];
+const VALID_PROVIDERS = ['claude', 'codex', 'cursor', 'gemini', 'copilot'];
 
 // File system watchers for provider project/session folders
 const PROVIDER_WATCH_PATHS = [
@@ -723,6 +726,7 @@ app.use('/api/providers', authenticateToken, providersRoutes);
 
 // Settings API Routes (protected)
 app.use('/api/settings', authenticateToken, settingsRoutes);
+app.use('/api/favorites', authenticateToken, favoritesRoutes);
 
 // CLI Authentication API Routes (protected)
 app.use('/api/cli', authenticateToken, cliAuthRoutes);
@@ -2158,7 +2162,19 @@ function handleChatConnection(ws, request) {
                 } else if (provider === 'gemini') {
                     success = abortGeminiSession(data.sessionId);
                 } else if (provider === 'copilot') {
-                    success = abortCopilotSession(data.sessionId);
+                    success = abortCopilotSession(data.sessionId, writer);
+                    // The running query sends completion only after abort is acknowledged
+                    // and its active/busy state has been released.
+                    if (success) {
+                        writer.send(createNormalizedMessage({
+                            kind: 'status',
+                            text: 'Stopping current request...',
+                            canInterrupt: false,
+                            sessionId: data.sessionId,
+                            provider,
+                        }));
+                        return;
+                    }
                 } else {
                     // Use Claude Agents SDK
                     success = await abortClaudeSDKSession(data.sessionId);
@@ -3227,6 +3243,11 @@ async function startServer() {
         const shutdownPlugins = async () => {
             stopScheduledTaskService();
             stopAllTapSessions();
+            try {
+                await clearCopilotSessionCache?.();
+            } catch (error) {
+                console.error('[copilot-sdk] Failed to clear session cache on shutdown:', error);
+            }
             await stopAllPlugins();
             process.exit(0);
         };

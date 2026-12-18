@@ -30,16 +30,24 @@ export default function ShellSessionPool({
 }: ShellSessionPoolProps) {
   const [pool, setPool] = useState<Map<string, PoolEntry>>(new Map());
 
-  // Add new session to pool when first seen; for existing sessions only update lastActiveAt
-  // (preserve the original session + project references so Shell does not get new props)
+  // Add new session to pool when first seen; for existing sessions preserve
+  // project reference while syncing session title updates (summary/name)
   useEffect(() => {
     if (!activeSession) return;
     setPool((prev) => {
       const next = new Map(prev);
       const existing = prev.get(activeSession.id);
       if (existing) {
-        // Already in pool — preserve session/project references, only refresh timestamp
-        next.set(activeSession.id, { ...existing, lastActiveAt: Date.now() });
+        const hasTitleChanged =
+          existing.session.summary !== activeSession.summary ||
+          existing.session.name !== activeSession.name;
+        next.set(activeSession.id, {
+          ...existing,
+          session: hasTitleChanged
+            ? { ...existing.session, summary: activeSession.summary, name: activeSession.name }
+            : existing.session,
+          lastActiveAt: Date.now(),
+        });
       } else {
         // New session — capture both session and project at entry time
         next.set(activeSession.id, { session: activeSession, project, lastActiveAt: Date.now() });

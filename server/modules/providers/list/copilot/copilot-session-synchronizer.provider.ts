@@ -25,7 +25,7 @@ function getPreferredJsonlPath(
   nativeSessionId: string,
   nativeEventsPath: string,
   hasNativeEvents: boolean
-): string {
+): string | null {
   if (hasNativeEvents) {
     return nativeEventsPath;
   }
@@ -37,7 +37,7 @@ function getPreferredJsonlPath(
   ) {
     return existing.jsonl_path;
   }
-  return nativeEventsPath;
+  return null;
 }
 
 async function synchronizeCopilotSessionById(nativeSessionId: string): Promise<{
@@ -71,6 +71,11 @@ async function synchronizeCopilotSessionById(nativeSessionId: string): Promise<{
       hasEventsJsonl = false;
     }
 
+    const jsonlPath = getPreferredJsonlPath(session.id, eventsJsonlPath, hasEventsJsonl);
+    if (!jsonlPath) {
+      return { sessionId: null, hasSummary: false };
+    }
+
     projectsDb.createProjectPath(session.cwd);
     sessionsDb.createSession(
       cloudCliSessionId,
@@ -79,7 +84,7 @@ async function synchronizeCopilotSessionById(nativeSessionId: string): Promise<{
       hasEventsJsonl ? undefined : session.summary || undefined,
       session.created_at,
       session.updated_at,
-      getPreferredJsonlPath(session.id, eventsJsonlPath, hasEventsJsonl),
+      jsonlPath,
       session.id
     );
 
@@ -210,6 +215,11 @@ export const copilotSessionSynchronizer: ISessionSynchronizer = {
           hasEventsJsonl = false;
         }
 
+        const jsonlPath = getPreferredJsonlPath(session.id, eventsJsonlPath, hasEventsJsonl);
+        if (!jsonlPath) {
+          continue;
+        }
+
         projectsDb.createProjectPath(projectPath);
         sessionsDb.createSession(
           cloudCliSessionId,
@@ -218,7 +228,7 @@ export const copilotSessionSynchronizer: ISessionSynchronizer = {
           hasEventsJsonl ? undefined : session.summary || undefined,
           session.created_at,
           session.updated_at,
-          getPreferredJsonlPath(session.id, eventsJsonlPath, hasEventsJsonl),
+          jsonlPath,
           session.id
         );
         if (summary) {

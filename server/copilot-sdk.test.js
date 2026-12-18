@@ -32,7 +32,9 @@ const {
 
 const tempPaths = [];
 
-afterEach(() => {
+afterEach(async () => {
+  await copilotSdk.clearCopilotSessionCache();
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   vi.clearAllMocks();
@@ -278,7 +280,13 @@ describe('getCopilotEventsPath', () => {
 });
 
 describe('queryCopilotSDK native persistence', () => {
-  it.each([false, true])('registers native events and user-scoped tools (resume=%s)', async (resume) => {
+  it.each([
+    { resume: false, model: undefined },
+    { resume: false, model: 'gemini-4-neon' },
+    { resume: true, model: undefined },
+    { resume: true, model: 'gpt-5.5' },
+    { resume: true, model: 'gemini-4-neon' },
+  ])('registers native events, selected model and user-scoped tools (resume=$resume, model=$model)', async ({ resume, model }) => {
     vi.stubEnv('SCHEDULED_TASKS_TOOLS', '1');
     const sessionId = `native-${Date.now()}`;
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-native-session-'));
@@ -326,6 +334,7 @@ describe('queryCopilotSDK native persistence', () => {
       'Use the native Copilot session.',
       {
         cwd,
+        model,
         ...(resume ? { sessionId } : {}),
         env: { SCHEDULED_TASK_ID: 'copilot-task', PATH: 'not-allowed' },
       },
@@ -350,6 +359,10 @@ describe('queryCopilotSDK native persistence', () => {
     expect(process.env.SCHEDULED_TASK_ID).not.toBe('copilot-task');
     expect(stopClient).toHaveBeenCalledOnce();
     const config = openSession.mock.calls[0][resume ? 1 : 0];
+    expect(config.model).toBe(resume ? model : model || 'gpt-5.5');
+    if (resume) {
+      expect(openSession.mock.calls[0][0]).toBe(sessionId);
+    }
     const createTool = config.tools.find((tool) => tool.name === 'schedule_create');
     expect(createTool).toBeDefined();
     vi.stubEnv('SCHEDULED_TASKS_WORKSPACE', '0');
@@ -374,6 +387,659 @@ describe('queryCopilotSDK native persistence', () => {
       projectPath: cwd,
     }));
   });
+});
+
+describe('queryCopilotSDK live session cache', () => {
+  const idleMs = 30 * 60 * 1000;
+
+  function makeSession() {
+    const listeners = new Map();
+    const emit = (type, data = {}, extra = {}) => {
+      const event = { type, data, ...extra };
+      for (const listener of [...(listeners.get(type) || [])]) listener(event);
+      for (const listener of [...(listeners.get('*') || [])]) listener(event);
+    };
+    const session = {
+      sessionId: 'native-cached-session',
+      on: (type, handler) => {
+        const key = typeof type === 'function' ? '*' : type;
+        const callback = typeof type === 'function' ? type : handler;
+        if (!listeners.has(key)) listeners.set(key, new Set());
+        listeners.get(key).add(callback);
+        return () => listeners.get(key).delete(callback);
+      },
+      send: vi.fn(async () => {
+        emit('assistant.message_delta', { messageId: 'reply', deltaContent: 'Hello' });
+        emit('assistant.message', { messageId: 'reply', content: 'Hello' });
+        emit('session.idle');
+      }),
+      abort: vi.fn().mockResolvedValue(undefined),
+      setModel: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockResolvedValue(undefined),
+    };
+    return { session, emit };
+  }
+
+  function setup() {
+    const fixture = makeSession();
+    vi.spyOn(CopilotClient.prototype, 'start').mockResolvedValue(undefined);
+    vi.spyOn(CopilotClient.prototype, 'stop').mockResolvedValue([]);
+    const create = vi.spyOn(CopilotClient.prototype, 'createSession').mockResolvedValue(fixture.session);
+    const resume = vi.spyOn(CopilotClient.prototype, 'resumeSession').mockResolvedValue(fixture.session);
+    vi.spyOn(sessionsDb, 'getSessionById').mockReturnValue({
+      session_id: 'managed-cached-session',
+      provider_session_id: fixture.session.sessionId,
+    });
+    vi.spyOn(sessionsDb, 'createSession').mockReturnValue('managed-cached-session');
+    summaryRefreshMocks.waitForCopilotSessionSummary.mockResolvedValue(null);
+    const writer = () => ({ send: vi.fn(), isWebSocketWriter: true, userId: 7 });
+    const options = {
+      sessionId: 'managed-cached-session',
+      cwd: os.tmpdir(),
+      model: 'gpt-5.5',
+    };
+    return { ...fixture, create, resume, writer, options };
+  }
+
+  it.each([false, true])('reuses the actual session across turns without retaining the old writer (resume=%s)', async (resumeExisting) => {
+    const fixture = setup();
+    const firstWriter = fixture.writer();
+    const secondWriter = fixture.writer();
+    const firstOptions = { ...fixture.options, sessionId: resumeExisting ? fixture.options.sessionId : undefined };
+    const nextOptions = {
+      ...fixture.options,
+      sessionId: resumeExisting ? fixture.options.sessionId : fixture.session.sessionId,
+    };
+
+    await queryCopilotSDK('First turn.', firstOptions, firstWriter);
+    expect(copilotSdk.isCopilotSessionActive(nextOptions.sessionId)).toBe(false);
+    expect(fixture.session.disconnect).not.toHaveBeenCalled();
+    const firstMessageCount = firstWriter.send.mock.calls.length;
+
+    await queryCopilotSDK('Second turn.', nextOptions, secondWriter);
+
+    expect(fixture.create).toHaveBeenCalledTimes(resumeExisting ? 0 : 1);
+    expect(fixture.resume).toHaveBeenCalledTimes(resumeExisting ? 1 : 0);
+    expect(fixture.session.send).toHaveBeenCalledTimes(2);
+    expect(firstWriter.send).toHaveBeenCalledTimes(firstMessageCount);
+    expect(secondWriter.send).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'stream_delta', content: 'Hello', sessionId: nextOptions.sessionId,
+    }));
+    expect(secondWriter.send.mock.calls.filter(([frame]) => frame.kind === 'stream_delta')).toHaveLength(1);
+    expect(copilotSdk.isCopilotSessionActive(nextOptions.sessionId)).toBe(false);
+  });
+
+  it('switches the cached session model without resuming or resetting an unspecified model', async () => {
+    const fixture = setup();
+    await queryCopilotSDK('First turn.', fixture.options, fixture.writer());
+    await queryCopilotSDK('Switch model.', { ...fixture.options, model: 'gemini-4-neon' }, fixture.writer());
+    await queryCopilotSDK('Keep model.', { ...fixture.options, model: undefined }, fixture.writer());
+
+    expect(fixture.resume).toHaveBeenCalledOnce();
+    expect(fixture.session.setModel).toHaveBeenCalledExactlyOnceWith('gemini-4-neon');
+    expect(fixture.session.setModel.mock.invocationCallOrder[0])
+      .toBeLessThan(fixture.session.send.mock.invocationCallOrder[1]);
+  });
+
+  it('expires and disconnects after 30 idle minutes, resetting expiry after each completed turn', async () => {
+    vi.useFakeTimers();
+    const fixture = setup();
+    await queryCopilotSDK('First turn.', fixture.options, fixture.writer());
+    await vi.advanceTimersByTimeAsync(idleMs - 1);
+    expect(fixture.session.disconnect).not.toHaveBeenCalled();
+
+    await queryCopilotSDK('Refresh idle expiry.', fixture.options, fixture.writer());
+    await vi.advanceTimersByTimeAsync(idleMs - 1);
+    expect(fixture.session.disconnect).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fixture.session.disconnect).toHaveBeenCalledOnce();
+
+    const replacement = makeSession();
+    fixture.resume.mockResolvedValue(replacement.session);
+    await queryCopilotSDK('Resume after expiry.', fixture.options, fixture.writer());
+    expect(fixture.resume).toHaveBeenCalledTimes(2);
+    expect(replacement.session.send).toHaveBeenCalledOnce();
+  });
+
+  it('does not expire a busy session and starts the idle timeout only after the turn completes', async () => {
+    vi.useFakeTimers();
+    const fixture = setup();
+    await queryCopilotSDK('First turn.', fixture.options, fixture.writer());
+    let markSent;
+    const sent = new Promise((resolve) => { markSent = resolve; });
+    fixture.session.send.mockImplementationOnce(async () => { markSent(); });
+    const query = queryCopilotSDK('Long running turn.', fixture.options, fixture.writer());
+    await sent;
+
+    await vi.advanceTimersByTimeAsync(idleMs * 2);
+    expect(fixture.session.disconnect).not.toHaveBeenCalled();
+    expect(copilotSdk.isCopilotSessionActive(fixture.options.sessionId)).toBe(true);
+    fixture.emit('session.idle');
+    await query;
+    await vi.advanceTimersByTimeAsync(idleMs);
+    expect(fixture.session.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('waits for an expired connection to detach before resuming the same native session', async () => {
+    vi.useFakeTimers();
+    const fixture = setup();
+    await queryCopilotSDK('First turn.', fixture.options, fixture.writer());
+    let finishDisconnect;
+    fixture.session.disconnect.mockImplementationOnce(() => new Promise((resolve) => {
+      finishDisconnect = resolve;
+    }));
+    await vi.advanceTimersByTimeAsync(idleMs);
+    const replacement = makeSession();
+    fixture.resume.mockResolvedValue(replacement.session);
+
+    const query = queryCopilotSDK('Resume after expiry.', fixture.options, fixture.writer());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fixture.resume).toHaveBeenCalledOnce();
+
+    finishDisconnect();
+    await query;
+    expect(fixture.resume).toHaveBeenCalledTimes(2);
+    expect(replacement.session.send).toHaveBeenCalledOnce();
+  });
+
+  it.each(['error', 'shutdown'])('discards an unusable cached connection after %s', async (outcome) => {
+    const fixture = setup();
+    await queryCopilotSDK('First turn.', fixture.options, fixture.writer());
+    const writer = fixture.writer();
+    if (outcome === 'shutdown') {
+      fixture.emit('session.shutdown');
+    } else {
+      fixture.session.send.mockRejectedValueOnce(new Error('Connection lost'));
+      await queryCopilotSDK('Failing turn.', fixture.options, writer);
+      expect(writer.send).toHaveBeenCalledWith(expect.objectContaining({ kind: 'error', content: 'Connection lost' }));
+    }
+
+    const replacement = makeSession();
+    fixture.resume.mockResolvedValue(replacement.session);
+    await queryCopilotSDK('Try again.', fixture.options, fixture.writer());
+
+    expect(fixture.session.disconnect).toHaveBeenCalledOnce();
+    expect(fixture.resume).toHaveBeenCalledTimes(2);
+    expect(replacement.session.send).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('aborts only the current turn and reuses the connection after acknowledgement (send pending=%s)', async (sendPending) => {
+    vi.useFakeTimers();
+    const fixture = setup();
+    await queryCopilotSDK('First turn.', fixture.options, fixture.writer());
+    const writer = fixture.writer();
+    let markSent;
+    const sent = new Promise((resolve) => { markSent = resolve; });
+    fixture.session.send.mockImplementationOnce(() => {
+      markSent();
+      return sendPending ? new Promise(() => {}) : Promise.resolve();
+    });
+    let finishAbort;
+    fixture.session.abort.mockImplementationOnce(() => new Promise((resolve) => {
+      finishAbort = resolve;
+    }));
+
+    const query = queryCopilotSDK('Cancelled turn.', fixture.options, writer);
+    await sent;
+    expect(copilotSdk.abortCopilotSession(fixture.options.sessionId)).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fixture.session.abort).toHaveBeenCalledOnce();
+    expect(copilotSdk.isCopilotSessionActive(fixture.options.sessionId)).toBe(true);
+    expect(fixture.session.disconnect).not.toHaveBeenCalled();
+
+    finishAbort();
+    await query;
+    expect(writer.send).toHaveBeenCalledWith(expect.objectContaining({ kind: 'complete', exitCode: 130 }));
+    expect(writer.send.mock.calls.filter(([frame]) => frame.kind === 'error')).toEqual([]);
+    expect(copilotSdk.isCopilotSessionActive(fixture.options.sessionId)).toBe(false);
+    const cancelledMessageCount = writer.send.mock.calls.length;
+
+    await queryCopilotSDK('Continue after cancellation.', fixture.options, fixture.writer());
+
+    expect(fixture.resume).toHaveBeenCalledOnce();
+    expect(fixture.session.send).toHaveBeenCalledTimes(3);
+    expect(fixture.session.disconnect).not.toHaveBeenCalled();
+    expect(writer.send).toHaveBeenCalledTimes(cancelledMessageCount);
+    await vi.advanceTimersByTimeAsync(idleMs);
+    expect(fixture.session.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it.each(['create', 'resume'])('keeps a connection cancelled during %s without sending the cancelled prompt', async (stage) => {
+    const fixture = setup();
+    if (stage === 'create') {
+      vi.mocked(sessionsDb.getSessionById).mockReturnValueOnce(null);
+    }
+    let finishSetup;
+    let markStarting;
+    const starting = new Promise((resolve) => { markStarting = resolve; });
+    fixture[stage].mockImplementationOnce(() => {
+      markStarting();
+      return new Promise((resolve) => { finishSetup = resolve; });
+    });
+    const writer = fixture.writer();
+    const query = queryCopilotSDK('Cancel before sending.', fixture.options, writer);
+    await starting;
+    expect(copilotSdk.abortCopilotSession(fixture.options.sessionId)).toBe(true);
+    finishSetup(fixture.session);
+    await query;
+
+    expect(sessionsDb.createSession).toHaveBeenCalledWith(
+      fixture.options.sessionId, 'copilot', fixture.options.cwd,
+      null, null, null, expect.any(String), fixture.session.sessionId
+    );
+    expect(fixture.session.send).not.toHaveBeenCalled();
+    expect(fixture.session.abort).toHaveBeenCalledOnce();
+    expect(fixture.session.disconnect).not.toHaveBeenCalled();
+    expect(writer.send).toHaveBeenCalledWith(expect.objectContaining({ kind: 'complete', exitCode: 130 }));
+
+    await queryCopilotSDK('Continue.', fixture.options, fixture.writer());
+    expect(fixture[stage]).toHaveBeenCalledOnce();
+    expect(fixture[stage === 'create' ? 'resume' : 'create']).not.toHaveBeenCalled();
+    expect(fixture.session.send).toHaveBeenCalledOnce();
+  });
+
+  it('reports an abort failure and discards the connection rather than reusing it', async () => {
+    const fixture = setup();
+    await queryCopilotSDK('First turn.', fixture.options, fixture.writer());
+    let markSent;
+    const sent = new Promise((resolve) => { markSent = resolve; });
+    fixture.session.send.mockImplementationOnce(async () => { markSent(); });
+    fixture.session.abort.mockRejectedValueOnce(new Error('Abort request failed'));
+    const writer = fixture.writer();
+    const query = queryCopilotSDK('Cancelled turn.', fixture.options, writer);
+    await sent;
+    expect(copilotSdk.abortCopilotSession(fixture.options.sessionId)).toBe(true);
+    await query;
+
+    expect(writer.send).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'error', content: 'Abort request failed',
+    }));
+    expect(writer.send).toHaveBeenCalledWith(expect.objectContaining({ kind: 'complete', exitCode: 1 }));
+    expect(fixture.session.disconnect).toHaveBeenCalledOnce();
+
+    const replacement = makeSession();
+    fixture.resume.mockResolvedValue(replacement.session);
+    await queryCopilotSDK('Try again.', fixture.options, fixture.writer());
+    expect(fixture.resume).toHaveBeenCalledTimes(2);
+    expect(replacement.session.send).toHaveBeenCalledOnce();
+  });
+
+  it('releases the turn before publishing its successful completion', async () => {
+    const fixture = setup();
+    const writer = fixture.writer();
+    const activeAtCompletion = [];
+    writer.send.mockImplementation(frame => {
+      if (frame.kind === 'complete') {
+        activeAtCompletion.push(copilotSdk.isCopilotSessionActive(fixture.options.sessionId));
+      }
+    });
+
+    await queryCopilotSDK('Finish this turn.', fixture.options, writer);
+
+    expect(activeAtCompletion).toEqual([false]);
+    expect(fixture.session.disconnect).not.toHaveBeenCalled();
+  });
+
+  it('does not publish a terminal failure while the unusable connection is still detaching', async () => {
+    vi.useFakeTimers();
+    const fixture = setup();
+    await queryCopilotSDK('First turn.', fixture.options, fixture.writer());
+    fixture.session.send.mockRejectedValueOnce(new Error('Connection lost'));
+    let finishDisconnect;
+    fixture.session.disconnect.mockImplementationOnce(() => new Promise(resolve => {
+      finishDisconnect = resolve;
+    }));
+    const writer = fixture.writer();
+    const query = queryCopilotSDK('Fail this turn.', fixture.options, writer);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const activeWhileDetaching = copilotSdk.isCopilotSessionActive(fixture.options.sessionId);
+    const earlyTerminalFrames = writer.send.mock.calls
+      .filter(([frame]) => ['error', 'complete'].includes(frame.kind));
+    finishDisconnect();
+    await query;
+    expect(activeWhileDetaching).toBe(true);
+    expect(earlyTerminalFrames).toEqual([]);
+    expect(copilotSdk.isCopilotSessionActive(fixture.options.sessionId)).toBe(false);
+    expect(writer.send).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'error', content: 'Connection lost',
+    }));
+    expect(writer.send).toHaveBeenCalledWith(expect.objectContaining({ kind: 'complete', exitCode: 1 }));
+  });
+
+  it('keeps cancellation busy until acknowledged and releases it before the aborted completion', async () => {
+    vi.useFakeTimers();
+    const fixture = setup();
+    let markSent;
+    const sent = new Promise(resolve => { markSent = resolve; });
+    fixture.session.send.mockImplementationOnce(async () => { markSent(); });
+    let finishAbort;
+    fixture.session.abort.mockImplementationOnce(() => new Promise(resolve => { finishAbort = resolve; }));
+    const writer = fixture.writer();
+    const activeAtCompletion = [];
+    writer.send.mockImplementation(frame => {
+      if (frame.kind === 'complete') {
+        activeAtCompletion.push(copilotSdk.isCopilotSessionActive(fixture.options.sessionId));
+      }
+    });
+    const query = queryCopilotSDK('Cancel this turn.', fixture.options, writer);
+    await sent;
+    expect(copilotSdk.abortCopilotSession(fixture.options.sessionId)).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writer.send.mock.calls.filter(([frame]) => frame.kind === 'complete')).toEqual([]);
+    expect(copilotSdk.isCopilotSessionActive(fixture.options.sessionId)).toBe(true);
+
+    finishAbort();
+    await query;
+
+    expect(activeAtCompletion).toEqual([false]);
+    expect(writer.send).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'complete', exitCode: 130, aborted: true,
+    }));
+    await queryCopilotSDK('Continue.', fixture.options, fixture.writer());
+    expect(fixture.resume).toHaveBeenCalledOnce();
+    expect(fixture.session.disconnect).not.toHaveBeenCalled();
+  });
+
+  it('confirms cancellation to a reconnected writer only after the turn is released', async () => {
+    vi.useFakeTimers();
+    const fixture = setup();
+    let markSent;
+    const sent = new Promise(resolve => { markSent = resolve; });
+    fixture.session.send.mockImplementationOnce(async () => { markSent(); });
+    let finishAbort;
+    fixture.session.abort.mockImplementationOnce(() => new Promise(resolve => { finishAbort = resolve; }));
+    const originalWriter = fixture.writer();
+    const reconnectedWriter = fixture.writer();
+    const query = queryCopilotSDK('Stop after reconnecting.', fixture.options, originalWriter);
+    await sent;
+    expect(copilotSdk.abortCopilotSession(fixture.options.sessionId, reconnectedWriter)).toBe(true);
+    expect(copilotSdk.abortCopilotSession(fixture.options.sessionId, reconnectedWriter)).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const earlyFrames = [...reconnectedWriter.send.mock.calls];
+    finishAbort();
+    await query;
+
+    expect(earlyFrames).toEqual([]);
+    expect(fixture.session.abort).toHaveBeenCalledOnce();
+    expect(copilotSdk.isCopilotSessionActive(fixture.options.sessionId)).toBe(false);
+    for (const writer of [originalWriter, reconnectedWriter]) {
+      expect(writer.send.mock.calls.filter(([frame]) => frame.kind === 'complete')).toEqual([
+        [expect.objectContaining({ kind: 'complete', exitCode: 130, aborted: true })],
+      ]);
+    }
+  });
+
+  it.each(['session.idle', 'session.error', 'session.shutdown'])('ignores a subagent %s when waiting for the main turn', async type => {
+    vi.useFakeTimers();
+    const fixture = setup();
+    let markSent;
+    const sent = new Promise(resolve => { markSent = resolve; });
+    fixture.session.send.mockImplementationOnce(async () => { markSent(); });
+    const writer = fixture.writer();
+    const query = queryCopilotSDK('Wait for the main agent.', fixture.options, writer);
+    await sent;
+    fixture.emit(type, { message: 'A child task finished' }, { agentId: 'child-agent' });
+    await vi.advanceTimersByTimeAsync(0);
+    const earlyTerminalFrames = writer.send.mock.calls
+      .filter(([frame]) => ['error', 'complete'].includes(frame.kind));
+    const activeAfterChildEvent = copilotSdk.isCopilotSessionActive(fixture.options.sessionId);
+    fixture.emit('session.idle');
+    await query;
+
+    expect(earlyTerminalFrames).toEqual([]);
+    expect(activeAfterChildEvent).toBe(true);
+    expect(writer.send).toHaveBeenCalledWith(expect.objectContaining({ kind: 'complete', exitCode: 0 }));
+    expect(fixture.session.disconnect).not.toHaveBeenCalled();
+  });
+
+  it('releases a running turn when the native session shuts down without an idle event', async () => {
+    vi.useFakeTimers();
+    const fixture = setup();
+    let markSent;
+    const sent = new Promise(resolve => { markSent = resolve; });
+    fixture.session.send.mockImplementationOnce(async () => { markSent(); });
+    const writer = fixture.writer();
+    let finished = false;
+    const query = queryCopilotSDK('Wait for a disconnected runtime.', fixture.options, writer)
+      .then(() => { finished = true; });
+    await sent;
+    fixture.emit('session.shutdown');
+    await vi.advanceTimersByTimeAsync(0);
+    const finishedAfterShutdown = finished;
+    if (!finished) fixture.emit('session.idle');
+    await query;
+
+    expect(finishedAfterShutdown).toBe(true);
+    expect(copilotSdk.isCopilotSessionActive(fixture.options.sessionId)).toBe(false);
+    expect(writer.send).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'error', content: expect.stringContaining('shut down'),
+    }));
+    expect(writer.send).toHaveBeenCalledWith(expect.objectContaining({ kind: 'complete', exitCode: 1 }));
+    const replacement = makeSession();
+    fixture.resume.mockResolvedValue(replacement.session);
+    await queryCopilotSDK('Resume after shutdown.', fixture.options, fixture.writer());
+    expect(fixture.resume).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['cwd', 'user', 'permissions'])('reopens the connection when its %s scope changes', async (scope) => {
+    const fixture = setup();
+    await queryCopilotSDK('First turn.', fixture.options, fixture.writer());
+    const writer = fixture.writer();
+    const options = { ...fixture.options };
+    if (scope === 'cwd') options.cwd = path.join(os.tmpdir(), 'other-project');
+    if (scope === 'user') writer.userId = 8;
+    if (scope === 'permissions') options.permissionMode = 'bypassPermissions';
+    const replacement = makeSession();
+    fixture.resume.mockResolvedValue(replacement.session);
+
+    await queryCopilotSDK('Changed context.', options, writer);
+
+    expect(fixture.session.disconnect).toHaveBeenCalledOnce();
+    expect(fixture.resume).toHaveBeenCalledTimes(2);
+    expect(replacement.session.send).toHaveBeenCalledOnce();
+  });
+
+  it('rejects overlapping turns without replacing or disconnecting the busy connection', async () => {
+    const fixture = setup();
+    await queryCopilotSDK('First turn.', fixture.options, fixture.writer());
+    let markSent;
+    const sent = new Promise((resolve) => { markSent = resolve; });
+    fixture.session.send.mockImplementationOnce(async () => { markSent(); });
+    const query = queryCopilotSDK('Running turn.', fixture.options, fixture.writer());
+    await sent;
+    const overlappingWriter = fixture.writer();
+
+    await queryCopilotSDK('Overlapping turn.', fixture.options, overlappingWriter);
+
+    expect(overlappingWriter.send).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'error', content: expect.stringContaining('already processing a message'), isProcessing: true,
+    }));
+    expect(overlappingWriter.send.mock.calls.filter(([frame]) => frame.kind === 'complete')).toEqual([]);
+    expect(fixture.session.disconnect).not.toHaveBeenCalled();
+    expect(copilotSdk.isCopilotSessionActive(fixture.options.sessionId)).toBe(true);
+    fixture.emit('session.idle');
+    await query;
+    expect(fixture.resume).toHaveBeenCalledOnce();
+    expect(fixture.session.send).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('queryCopilotSDK pending session status', () => {
+  it.each([
+    ['start', 'complete'],
+    ['resume', 'complete'],
+    ['start', 'fail'],
+    ['resume', 'fail'],
+    ['start', 'abort'],
+    ['resume', 'abort'],
+  ])('tracks a session during %s and cleans up on %s', async (stage, outcome) => {
+    const sessionId = `copilot-pending-${stage}-${outcome}`;
+    const nativeSessionId = `native-${sessionId}`;
+    let release;
+    let reject;
+    const pending = new Promise((resolve, rejectPending) => {
+      release = resolve;
+      reject = rejectPending;
+    });
+    let entered;
+    const stageEntered = new Promise((resolve) => { entered = resolve; });
+    const waitForStage = () => {
+      entered();
+      return pending;
+    };
+    const handlers = new Map();
+    let runningStartTime;
+    const fakeSession = {
+      sessionId: nativeSessionId,
+      on: (eventName, handler) => {
+        if (typeof eventName !== 'string') return () => {};
+        handlers.set(eventName, handler);
+        return () => handlers.delete(eventName);
+      },
+      send: vi.fn(async () => {
+        runningStartTime = copilotSdk.getCopilotSessionStartTime(sessionId);
+        setTimeout(() => handlers.get('session.idle')?.({ type: 'session.idle', data: {} }), 0);
+      }),
+      abort: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.spyOn(CopilotClient.prototype, 'start')
+      .mockImplementation(stage === 'start' ? waitForStage : async () => {});
+    vi.spyOn(CopilotClient.prototype, 'stop').mockResolvedValue([]);
+    vi.spyOn(CopilotClient.prototype, 'resumeSession')
+      .mockImplementation(stage === 'resume' ? waitForStage : async () => fakeSession);
+    vi.spyOn(sessionsDb, 'getSessionById').mockReturnValue({
+      session_id: sessionId,
+      provider_session_id: nativeSessionId,
+    });
+    vi.spyOn(sessionsDb, 'createSession').mockReturnValue(sessionId);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const messages = [];
+    const startedAt = Date.now();
+    const query = queryCopilotSDK('Continue.', {
+      sessionId,
+      cwd: os.tmpdir(),
+      env: { SCHEDULED_TASK_ID: 'copilot-status-test' },
+    }, { send: frame => messages.push(JSON.parse(frame)) });
+    await stageEntered;
+
+    let pendingStartTime;
+    try {
+      expect(copilotSdk.isCopilotSessionActive(sessionId)).toBe(true);
+      expect(copilotSdk.getActiveCopilotSessions()).toContain(sessionId);
+      pendingStartTime = copilotSdk.getCopilotSessionStartTime(sessionId);
+      expect(pendingStartTime).toBeGreaterThanOrEqual(startedAt);
+      expect(pendingStartTime).toBeLessThanOrEqual(Date.now());
+      if (outcome === 'abort') {
+        expect(copilotSdk.abortCopilotSession(sessionId)).toBe(true);
+      }
+    } finally {
+      if (outcome === 'fail') reject(new Error('Copilot setup failed'));
+      else release(stage === 'resume' ? fakeSession : undefined);
+      await query;
+    }
+
+    expect(copilotSdk.isCopilotSessionActive(sessionId)).toBe(false);
+    expect(copilotSdk.getActiveCopilotSessions()).not.toContain(sessionId);
+    expect(copilotSdk.getCopilotSessionStartTime(sessionId)).toBeNull();
+    expect(messages.filter(frame => frame.kind === 'complete')).toEqual([
+      expect.objectContaining({
+        sessionId,
+        exitCode: outcome === 'complete' ? 0 : outcome === 'abort' ? 130 : 1,
+      }),
+    ]);
+    if (outcome === 'complete') {
+      expect(runningStartTime).toBe(pendingStartTime);
+    } else {
+      expect(fakeSession.send).not.toHaveBeenCalled();
+    }
+    if (outcome === 'abort') {
+      expect(messages.filter(frame => frame.kind === 'error')).toEqual([]);
+    }
+  });
+});
+
+describe('queryCopilotSDK session errors', () => {
+  it.each(['during-send', 'after-send', 'without-idle', 'send-rejects'])(
+    'reports a native error once and completes as failed (%s)',
+    async (timing) => {
+      const sessionId = `copilot-error-${timing}`;
+      const message = 'Execution failed: CAPIError: 400 invalid request body (Request ID: test-request)';
+      const errorEvent = {
+        type: 'session.error',
+        id: 'native-error-event',
+        timestamp: '2026-11-18T09:32:25.556Z',
+        data: { errorType: 'query', message, statusCode: 400 },
+      };
+      const handlers = new Map();
+      const emitError = () => handlers.get('session.error')?.(errorEvent);
+      const emitIdle = () => handlers.get('session.idle')?.({ type: 'session.idle', data: {} });
+      let releaseSend;
+      const pendingSend = new Promise((resolve) => { releaseSend = resolve; });
+      const fakeSession = {
+        sessionId,
+        on: (eventName, handler) => {
+          if (typeof eventName !== 'string') return () => {};
+          handlers.set(eventName, handler);
+          return () => handlers.delete(eventName);
+        },
+        send: async () => {
+          if (timing === 'during-send') {
+            queueMicrotask(emitError);
+            await pendingSend;
+          } else if (timing === 'send-rejects') {
+            emitError();
+            throw new Error(message);
+          } else {
+            setTimeout(() => {
+              emitError();
+              if (timing !== 'without-idle') emitIdle();
+            }, 0);
+          }
+        },
+        disconnect: async () => {},
+      };
+      vi.spyOn(CopilotClient.prototype, 'start').mockResolvedValue(undefined);
+      vi.spyOn(CopilotClient.prototype, 'stop').mockResolvedValue([]);
+      vi.spyOn(CopilotClient.prototype, 'createSession').mockResolvedValue(fakeSession);
+      vi.spyOn(sessionsDb, 'createSession').mockReturnValue(sessionId);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const messages = [];
+      // Let the pre-fix implementation finish too, so failure means a missing
+      // error frame rather than a hung test.
+      const watchdog = setTimeout(() => {
+        releaseSend();
+        setTimeout(emitIdle, 0);
+      }, 500);
+      try {
+        await queryCopilotSDK('Inspect the configuration.', {
+          cwd: os.tmpdir(),
+          env: { SCHEDULED_TASK_ID: 'copilot-error-test' },
+        }, { send: frame => messages.push(JSON.parse(frame)) });
+      } finally {
+        clearTimeout(watchdog);
+        releaseSend();
+      }
+
+      expect(messages.filter(frame => frame.kind === 'error')).toEqual([expect.objectContaining({
+        id: 'native-error-event',
+        timestamp: '2026-11-18T09:32:25.556Z',
+        sessionId,
+        provider: 'copilot',
+        content: message,
+      })]);
+      expect(messages.filter(frame => frame.kind === 'complete')).toEqual([expect.objectContaining({
+        sessionId,
+        provider: 'copilot',
+        exitCode: 1,
+      })]);
+      expect(copilotSdk.isCopilotSessionActive(sessionId)).toBe(false);
+      expect(summaryRefreshMocks.waitForCopilotSessionSummary).not.toHaveBeenCalled();
+      expect(handlers.has('session.error')).toBe(false);
+    },
+  );
 });
 
 describe('buildCopilotAttachments', () => {
@@ -411,10 +1077,26 @@ describe('buildCopilotAttachments', () => {
 });
 
 describe('Copilot internal tools', () => {
+  it('launches extensions through the bundled bootstrap with SDK resolution', async () => {
+    const provider = copilotSdk.createCopilotExtensionLaunchProvider();
+    const modulePath = path.join(os.tmpdir(), 'copilot-extension.mjs');
+    const { launch } = await provider.resolve({ modulePath });
+
+    expect(launch.executable).toBe(process.execPath);
+    expect(launch.env).toEqual({ EXTENSION_PATH: modulePath });
+    expect(launch.args).toHaveLength(1);
+    expect(path.basename(launch.args[0])).toBe('extension_bootstrap.mjs');
+    expect(fs.existsSync(launch.args[0])).toBe(true);
+    expect(fs.existsSync(path.join(path.dirname(launch.args[0]), 'extension_sdk_resolver.mjs'))).toBe(true);
+  });
+
   it('registers download and image tools on every session', () => {
     const config = copilotSdk.buildCopilotSessionConfig({ model: 'gpt-5.5' });
 
     expect(config.model).toBe('gpt-5.5');
+    expect(path.isAbsolute(config.extensionSdkPath)).toBe(true);
+    expect(fs.existsSync(path.join(config.extensionSdkPath, 'index.js'))).toBe(true);
+    expect(fs.existsSync(path.join(config.extensionSdkPath, 'extension.js'))).toBe(true);
     expect(config.tools.map((tool) => tool.name)).toEqual(expect.arrayContaining(['download', 'image']));
     expect(config.tools.every((tool) => tool.skipPermission === true)).toBe(true);
   });

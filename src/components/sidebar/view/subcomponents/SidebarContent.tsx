@@ -15,8 +15,9 @@ import { api, authenticatedFetch } from '../../../../utils/api';
 import { forkTreeStore } from '../../utils/forkTreeStore';
 import { buildForkTree } from '../../utils/forkTree';
 import { buildSessionListSignature } from '../../utils/sessionListSignature';
+import { FavoriteGroupsProvider, FavoriteGroupsView, FavoriteSessionButton } from './FavoriteGroups';
 
-type SearchMode = 'projects' | 'conversations' | 'recent';
+type SearchMode = 'projects' | 'conversations' | 'recent' | 'favorites';
 
 function HighlightedSnippet({
   snippet,
@@ -180,11 +181,15 @@ export default function SidebarContent({
     const key = `${sessionId}:${provider}`;
     setHiddenSessions((prev) => new Map(prev).set(key, lastActivity));
     try {
-      await authenticatedFetch(`/api/sessions/${sessionId}/hide`, {
+      const response = await authenticatedFetch(`/api/sessions/${sessionId}/hide`, {
         method: 'POST',
         body: JSON.stringify({ provider, lastActivity }),
       });
-    } catch {
+      if (!response.ok) {
+        throw new Error(`Failed to hide session: ${response.status}`);
+      }
+    } catch (error) {
+      console.error('[Sidebar] Failed to hide session:', error);
       setHiddenSessions((prev) => {
         const next = new Map(prev);
         next.delete(key);
@@ -436,6 +441,7 @@ export default function SidebarContent({
   }, [loadMore, filteredRecentSessions.length, visibleCount]);
 
   return (
+    <FavoriteGroupsProvider t={t}>
     <div className="flex h-full w-full flex-col bg-background/80 backdrop-blur-sm md:select-none" style={{}}>
       <SidebarHeader
         isPWA={isPWA}
@@ -458,7 +464,12 @@ export default function SidebarContent({
       />
 
       <ScrollArea ref={scrollAreaRef} className="flex-1 overflow-y-auto overscroll-contain md:px-1.5 md:py-2">
-        {searchMode === 'recent' && !showConversationSearch ? (
+        {searchMode === 'favorites' ? (
+          <FavoriteGroupsView filter={searchFilter} t={t} onSessionSelect={session => {
+            const project = projects.find(item => (item.fullPath || item.path) === session.projectPath);
+            projectListProps.onSessionSelect(session, project?.name || session.__projectName || '');
+          }} />
+        ) : searchMode === 'recent' && !showConversationSearch ? (
           <div className="space-y-1 px-2 py-1">
             {/* Project filter badges */}
             {projectBadges.length > 0 && (
@@ -600,9 +611,9 @@ export default function SidebarContent({
                     </span>
                   </div>
                   {projectResult.sessions.map((session) => (
+                    <div key={`${projectResult.projectName}-${session.sessionId}`} className="relative">
                     <button
-                      key={`${projectResult.projectName}-${session.sessionId}`}
-                      className="w-full rounded-md px-2 py-2 text-left transition-colors hover:bg-accent/50"
+                      className="w-full rounded-md py-2 pl-2 pr-8 text-left transition-colors hover:bg-accent/50"
                       onClick={() =>
                         onConversationResultClick(
                           projectResult.projectName,
@@ -633,6 +644,14 @@ export default function SidebarContent({
                         ))}
                       </div>
                     </button>
+                    <div className="absolute right-0 top-1">
+                      <FavoriteSessionButton session={{
+                        id: session.sessionId,
+                        summary: session.sessionSummary,
+                        __provider: session.provider || session.matches[0]?.provider || 'claude',
+                      }} t={t} />
+                    </div>
+                    </div>
                   ))}
                 </div>
               ))}
@@ -654,5 +673,6 @@ export default function SidebarContent({
         t={t}
       />
     </div>
+    </FavoriteGroupsProvider>
   );
 }

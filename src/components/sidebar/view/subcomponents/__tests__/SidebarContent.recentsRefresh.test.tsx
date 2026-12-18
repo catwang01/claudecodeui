@@ -1,4 +1,4 @@
-import { render, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import type { TFunction } from 'i18next';
 import { beforeEach, expect, test, vi } from 'vitest';
@@ -18,7 +18,11 @@ vi.mock('../../../../../utils/api', () => ({
 vi.mock('../SidebarHeader', () => ({ default: () => null }));
 vi.mock('../SidebarFooter', () => ({ default: () => null }));
 vi.mock('../SidebarProjectList', () => ({ default: () => null }));
-vi.mock('../SidebarSessionItem', () => ({ default: () => null }));
+vi.mock('../SidebarSessionItem', () => ({
+  default: ({ session, onHideSession }: { session: ProjectSession; onHideSession: () => void }) => (
+    <button onClick={onHideSession}>{session.summary}</button>
+  ),
+}));
 
 class NoopIntersectionObserver {
   observe() {}
@@ -160,4 +164,30 @@ test('does not refetch when only mutable fields change', async () => {
   // Give the 300 ms debounce room to fire; it must not.
   await new Promise((resolve) => setTimeout(resolve, 400));
   expect(recentSessionsMock).toHaveBeenCalledTimes(1);
+});
+
+test('restores a Copilot session when the hide API rejects the request', async () => {
+  const copilot = { ...session('copilot-session'), __provider: 'copilot' as const };
+  const first = { ...project([]), copilotSessions: [copilot] };
+  recentSessionsMock.mockResolvedValue({
+    ok: true,
+    json: async () => ({ sessions: [copilot], hasMore: false, offset: 0, limit: 50 }),
+  });
+  authenticatedFetchMock.mockImplementation(async (url: string) => (
+    url.endsWith('/hide')
+      ? { ok: false, status: 400 }
+      : { ok: true, json: async () => ({}) }
+  ));
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    render(<SidebarContent {...toProps([first])} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'copilot-session' }));
+    await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalledWith(
+      '/api/sessions/copilot-session/hide',
+      expect.objectContaining({ method: 'POST' }),
+    ));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'copilot-session' })).not.toBeNull());
+  } finally {
+    errorSpy.mockRestore();
+  }
 });

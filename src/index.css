@@ -216,17 +216,60 @@
     transition: box-shadow 200ms ease-in-out;
   }
   
-  /* Respect reduced motion preference */
+  /* Respect reduced motion preference for decorative UI transitions while
+     keeping live execution status indicators (.live-status-anim) active on
+     Windows Cloud PC / RDP where client-area animation is disabled by default. */
   @media (prefers-reduced-motion: reduce) {
-    *,
-    ::before,
-    ::after {
+    *:not(.live-status-anim),
+    *:not(.live-status-anim)::before,
+    *:not(.live-status-anim)::after {
       animation-duration: 0.01ms !important;
       animation-iteration-count: 1 !important;
       transition-duration: 0.01ms !important;
       scroll-behavior: auto !important;
     }
   }
+}
+
+@keyframes session-radar-wave {
+  0% {
+    transform: scale(0.8);
+    opacity: 0.95;
+  }
+  75% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+}
+
+@keyframes session-core-breathe {
+  0%,
+  100% {
+    transform: scale(0.72);
+    opacity: 0.38;
+    box-shadow: 0 0 2px rgba(245, 158, 11, 0.3);
+  }
+  50% {
+    transform: scale(1.15);
+    opacity: 1;
+    box-shadow: 0 0 10px 2px rgba(245, 158, 11, 0.9);
+  }
+}
+
+.session-radar-wave {
+  animation: session-radar-wave 1.6s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.session-radar-wave-delayed {
+  animation: session-radar-wave 1.6s cubic-bezier(0, 0, 0.2, 1) 0.8s infinite;
+}
+
+.session-core-breathe {
+  animation: session-core-breathe 1.6s ease-in-out infinite;
 }
 
 @layer utilities {

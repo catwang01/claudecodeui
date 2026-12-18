@@ -61,6 +61,9 @@ claudecodeui/
 
 ## Development Workflow
 
+For isolated automated checks, Copilot runtime smoke tests, and multi-instance
+previews, follow the [agent testing guide](docs/agent-testing.md).
+
 - `npm run dev` — Start both the frontend and backend in development mode
 - `npm run build` — Create a production build (client + server)
 - `npm run server` — Start only the backend server (via tsx)
